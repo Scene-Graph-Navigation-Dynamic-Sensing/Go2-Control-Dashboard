@@ -1,0 +1,491 @@
+"""Go2 dashboard server. Start it with ./run.sh"""
+
+import argparse
+import asyncio
+import collections
+import ipaddress
+import json
+import math
+import os
+import signal
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiohttp import WSMsgType, web
+
+import commands as c
+
+STATIC = Path(__file__).parent / "static"
+MAX_LINEAR = 1.0    # m/s
+MAX_TURN = 1.5      # rad/s
+MAX_TILT = 0.5      # rad
+DRIVE_TIMEOUT = 0.4  # s without a drive message before the robot is stopped
+UNLOCK_SECONDS = 60
+
+
+class Refused(Exception):
+    """A command was not sent. The message is shown to the person."""
+
+
+def number(value, low, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise Refused("That value is not a number.")
+    return max(low, min(high, value))
+
+
+class Driver:
+    """Starts and stops `ros2 launch go2_robot_sdk robot.launch.py`."""
+
+    def __init__(self, log):
+        self.process = None
+        self.log = log
+
+    def running(self):
+        return self.process is not None and self.process.returncode is None
+
+    async def start(self, ip, slam, nav):
+        flag = lambda on: "true" if on else "false"
+        self.process = await asyncio.create_subprocess_exec(
+            "ros2", "launch", "go2_robot_sdk", "robot.launch.py", "rviz2:=false",
+            f"slam:={flag(slam)}", f"nav2:={flag(nav)}",
+            env={**os.environ, "ROBOT_IP": ip, "CONN_TYPE": "webrtc"},
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True, limit=1 << 20)
+        asyncio.create_task(self._read(self.process))
+
+    async def _read(self, process):
+        while True:
+            try:
+                line = await process.stdout.readline()
+            except ValueError:  # one line longer than the buffer
+                continue
+            if not line:
+                break
+            text = line.decode(errors="replace").rstrip()
+            print(text, flush=True)
+            if any(w in text for w in ("ERROR", "Error", "Failed", "validated", "process has died")):
+                self.log(text[-300:], "robot")
+        code = await process.wait()
+        self.log(f"Robot driver ended (code {code}).", "robot")
+
+    async def stop(self):
+        process = self.process
+        if not self.running():
+            return
+        for sig, wait in ((signal.SIGINT, 8), (signal.SIGTERM, 4), (signal.SIGKILL, 2)):
+            try:
+                os.killpg(process.pid, sig)
+                await asyncio.wait_for(process.wait(), wait)
+                return
+            except ProcessLookupError:
+                return
+            except asyncio.TimeoutError:
+                pass
+
+
+class Dashboard:
+    def __init__(self, bridge, demo):
+        self.bridge, self.demo = bridge, demo
+        self.clients = []
+        self.events = collections.deque(maxlen=80)
+        self.event_id = 0
+        self.driver = Driver(self.log)
+        self.busy = False          # driver is starting or stopping
+        self.stopped = False       # Stop was pressed and not yet released
+        self.unlocked_until = 0.0
+        self.avoid = False
+        self.drive = None          # (x, y, yaw) while someone drives
+        self.drive_at = 0.0
+        self.drive_by = None
+        self.stop_ticks = 0
+        self.follow_up = None
+
+    def log(self, text, kind="info"):
+        self.event_id += 1
+        self.events.append(
+            {"id": self.event_id, "time": time.strftime("%H:%M:%S"), "text": text, "kind": kind})
+
+    # Motion ---------------------------------------------------------------
+
+    def halt(self):
+        """Stop walking. Repeated over a few ticks so it lands after the last move."""
+        self.drive = self.drive_by = None
+        if self.follow_up:
+            self.follow_up.cancel()
+            self.follow_up = None
+        self.stop_ticks = 4
+        self._send_stop()
+
+    def _send_stop(self):
+        # The driver ignores all-zero velocities, so stopping needs its own command.
+        self.bridge.request(c.SPORT, c.STOP_MOVE)
+        if self.avoid:
+            self.bridge.request(c.AVOID, 1003, {"x": 0, "y": 0, "yaw": 0, "mode": 0})
+
+    async def motion_loop(self):
+        while True:
+            await asyncio.sleep(0.1)
+            try:
+                if self.drive and time.monotonic() - self.drive_at > DRIVE_TIMEOUT:
+                    self.halt()
+                    self.log("Driving signal lost. Robot told to stop.", "warn")
+                if self.stopped:
+                    # Zero velocity on the higher-priority input holds Nav2 back.
+                    self.bridge.twist(0, 0, 0)
+                elif self.drive:
+                    self.bridge.twist(*self.drive)
+                if self.stop_ticks:
+                    self.stop_ticks -= 1
+                    self._send_stop()
+            except Exception as e:
+                print(f"Motion loop: {e}", flush=True)
+
+    # Messages from the page -------------------------------------------------
+
+    def need_ready(self, when_stopped=False):
+        if not self.bridge.live():
+            raise Refused("Robot is not connected.")
+        if self.stopped and not when_stopped:
+            raise Refused("Robot is stopped. Press Resume first.")
+
+    def unlocked(self):
+        return time.monotonic() < self.unlocked_until
+
+    async def handle(self, client, m):
+        kind = m.get("type")
+        handler = getattr(self, f"on_{kind}", None) if isinstance(kind, str) else None
+        if handler is None:
+            raise Refused("Unknown command.")
+        result = handler(client, m)
+        if asyncio.iscoroutine(result):
+            await result
+
+    def on_stop(self, client, m):
+        if not self.stopped:
+            self.log("Stopped.", "warn")
+        self.stopped = True
+        self.unlocked_until = 0.0
+        self.halt()
+
+    def on_resume(self, client, m):
+        self.stopped = False
+        self.log("Resumed.")
+
+    def on_drive(self, client, m):
+        x, y, yaw = (number(m.get(k, 0), -1, 1) for k in ("x", "y", "yaw"))
+        if not (x or y or yaw):
+            if self.drive and self.drive_by is client:
+                self.halt()
+            return
+        self.need_ready()
+        if self.drive and self.drive_by is not client:
+            raise Refused("Another window is driving the robot.")
+        speed = number(m.get("speed", 0.4), 0.1, MAX_LINEAR)
+        turn = number(m.get("turn", 0.8), 0.2, MAX_TURN)
+        self.stop_ticks = 0
+        self.drive = (x * speed, y * speed, yaw * turn)
+        self.drive_at, self.drive_by = time.monotonic(), client
+
+    def on_action(self, client, m):
+        a = c.ACTIONS.get(m.get("id"))
+        if a is None:
+            raise Refused("Unknown action.")
+        if c.blocked(a) and m.get("on") is not False:
+            raise Refused(f"Blocked to protect the enclosure. {a['harm']}")
+        self.need_ready(a.get("when_stopped", False))
+        if a["locked"] and not self.unlocked() and m.get("on") is not False:
+            raise Refused("Unlock acrobatics first.")
+        if self.drive:
+            raise Refused("Stop driving before starting an action.")
+        parameter, label = None, a["label"]
+        if a.get("kind") == "switch":
+            on = m.get("on") is not False
+            parameter, label = {"data": on}, f"{label}: {'start' if on else 'end'}"
+        if self.follow_up:
+            self.follow_up.cancel()
+            self.follow_up = None
+        self.stop_ticks = 0
+        self.bridge.request(c.SPORT, a["api"], parameter)
+        if "then" in a:
+            delay, api = a["then"]
+            self.follow_up = asyncio.get_running_loop().call_later(
+                delay, self.bridge.request, c.SPORT, api)
+        self.log(f"Sent: {label}")
+
+    def on_unlock(self, client, m):
+        if m.get("on"):
+            if c.ENCLOSURE_ATTACHED:
+                raise Refused("Acrobatics are blocked while the enclosure is attached.")
+            self.need_ready()
+            self.unlocked_until = time.monotonic() + UNLOCK_SECONDS
+            self.log(f"Acrobatics unlocked for {UNLOCK_SECONDS} seconds.", "warn")
+        else:
+            self.unlocked_until = 0.0
+
+    def on_avoid(self, client, m):
+        self.need_ready()
+        if self.drive:
+            raise Refused("Stop driving before changing obstacle avoidance.")
+        on, loop = bool(m.get("on")), asyncio.get_running_loop()
+
+        def finish(ok):
+            if ok:
+                self.bridge.request(c.AVOID, 1001, {"enable": on})
+                self.avoid = on
+                self.log(f"Sent: obstacle avoidance {'on' if on else 'off'}")
+            else:
+                self.log("Obstacle avoidance was not changed. The driver did not answer.", "error")
+        self.bridge.set_avoid_routing(on, lambda ok: loop.call_soon_threadsafe(finish, ok))
+
+    def on_tilt(self, client, m):
+        self.need_ready()
+        if self.drive:
+            raise Refused("Stop driving before tilting the body.")
+        x, y, z = (number(m.get(k, 0), -MAX_TILT, MAX_TILT) for k in ("roll", "pitch", "yaw"))
+        self.bridge.request(c.SPORT, 1007, {"x": x, "y": y, "z": z})
+
+    def on_speed_level(self, client, m):
+        self.need_ready()
+        level = int(number(m.get("value"), -1, 1))
+        self.bridge.request(c.SPORT, 1015, {"data": level})
+        self.log(f"Sent: robot pace {('slow', 'normal', 'fast')[level + 1]}")
+
+    def on_light(self, client, m):
+        self.need_ready(True)
+        if m.get("color") not in c.LIGHT_COLORS:
+            raise Refused("Unknown light color.")
+        self.bridge.request(c.VUI, 1007, {"color": m["color"], "time": 10})
+        self.log(f"Sent: {m['color']} light for 10 seconds")
+
+    def on_brightness(self, client, m):
+        self.need_ready(True)
+        value = int(number(m.get("value"), 0, 10))
+        self.bridge.request(c.VUI, 1005, {"brightness": value})
+        self.log(f"Sent: headlight {value}/10")
+
+    def on_volume(self, client, m):
+        self.need_ready(True)
+        value = int(number(m.get("value"), 0, 10))
+        self.bridge.request(c.VUI, 1003, {"volume": value})
+        self.log(f"Sent: volume {value}/10")
+
+    def on_custom(self, client, m):
+        self.need_ready()
+        topic = c.CUSTOM_TOPICS.get(m.get("topic"))
+        if topic is None:
+            raise Refused("Unknown service.")
+        if topic == c.SPORT and not c.custom_motion_ok(m.get("api")):
+            raise Refused("Blocked to protect the enclosure. Only known gentle motions are allowed.")
+        if topic != c.VUI and not c.ENCLOSURE_ATTACHED and not self.unlocked():
+            raise Refused("Unlock acrobatics first. A custom command can trigger any motion.")
+        api = m.get("api")
+        if isinstance(api, bool) or not isinstance(api, int) or not 1000 <= api <= 9999:
+            raise Refused("Command number must be between 1000 and 9999.")
+        text = str(m.get("parameter") or "").strip()
+        try:
+            parameter = json.loads(text) if text else None
+        except ValueError:
+            raise Refused('Parameters must be JSON, for example {"data": true}.')
+        self.bridge.request(topic, api, parameter)
+        self.log(f"Sent: custom command {api} {text}")
+
+    async def on_connect(self, client, m):
+        if self.demo:
+            raise Refused("Demo mode has no driver to start.")
+        if self.busy or self.driver.running():
+            raise Refused("The robot driver is already running.")
+        if self.bridge.driver_running():
+            raise Refused("A driver is already running in another terminal.")
+        try:
+            ip = str(ipaddress.IPv4Address(str(m.get("ip", "")).strip()))
+        except ValueError:
+            raise Refused("Enter a robot address such as 192.168.12.1.")
+        self.busy = True
+        try:
+            self.avoid = False
+            self.log(f"Starting robot driver for {ip}. Close the phone app if it is open.")
+            await self.driver.start(ip, bool(m.get("slam")), bool(m.get("nav")))
+        except FileNotFoundError:
+            raise Refused("ros2 was not found. Start the dashboard with ./run.sh.")
+        finally:
+            self.busy = False
+
+    async def on_disconnect(self, client, m):
+        if self.busy or not self.driver.running():
+            raise Refused("This dashboard did not start the driver, so it cannot close it.")
+        self.busy = True
+        try:
+            self.halt()
+            await asyncio.sleep(0.5)
+            await self.driver.stop()
+            self.avoid = False
+        finally:
+            self.busy = False
+
+    # Web ------------------------------------------------------------------
+
+    def state(self):
+        return {
+            "type": "state", "live": self.bridge.live(), "demo": self.demo,
+            "driver": self.bridge.driver_running(), "owned": self.driver.running(),
+            "busy": self.busy, "stopped": self.stopped, "avoid": self.avoid,
+            "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
+            "robot": dict(self.bridge.robot), "scan": self.bridge.scan if self.bridge.live() else []}
+
+    async def broadcast_loop(self):
+        while True:
+            await asyncio.sleep(0.2)
+            if not self.clients:
+                continue
+            try:
+                state = self.state()
+            except Exception as e:
+                print(f"State: {e}", flush=True)
+                continue
+            for client in list(self.clients):
+                if client.get("busy"):
+                    continue  # slow page: skip this update
+                client["busy"] = True
+                asyncio.create_task(self._push(client, state))
+
+    async def _push(self, client, state):
+        try:
+            events = [e for e in self.events if e["id"] > client["seen"]]
+            if events:
+                client["seen"] = events[-1]["id"]
+            await client["ws"].send_json({**state, "events": events})
+        except (ConnectionError, RuntimeError):
+            pass
+        finally:
+            client["busy"] = False
+
+    async def websocket(self, request):
+        ws = web.WebSocketResponse(heartbeat=5, max_msg_size=16384)
+        await ws.prepare(request)
+        client = {"ws": ws, "seen": 0, "busy": False}
+        await ws.send_json({"type": "setup", "groups": c.GROUPS, "colors": c.LIGHT_COLORS,
+                            "topics": list(c.CUSTOM_TOPICS), "enclosure": c.ENCLOSURE_ATTACHED,
+                            "ip": os.environ.get("ROBOT_IP", "192.168.12.1")})
+        self.clients.append(client)
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    data = json.loads(msg.data)
+                    if not isinstance(data, dict):
+                        raise Refused("Unknown command.")
+                    if data.get("type") in ("connect", "disconnect"):
+                        asyncio.create_task(self._guard(client, data))  # slow; keep Stop responsive
+                    else:
+                        await self._guard(client, data)
+                except (ValueError, Refused):
+                    pass
+        finally:
+            self.clients.remove(client)
+            if self.drive_by is client:
+                self.halt()
+                self.log("Driving window closed. Robot told to stop.", "warn")
+        return ws
+
+    async def _guard(self, client, data):
+        try:
+            await self.handle(client, data)
+        except Refused as e:
+            await self._refuse(client, str(e))
+        except Exception as e:
+            print(f"Command {data.get('type')}: {e!r}", flush=True)
+            await self._refuse(client, f"Command failed: {e}")
+
+    async def _refuse(self, client, text):
+        try:
+            await client["ws"].send_json({"type": "refused", "text": text})
+        except (ConnectionError, RuntimeError):
+            pass
+
+    async def camera(self, request):
+        res = web.StreamResponse(headers={
+            "Content-Type": "multipart/x-mixed-replace; boundary=frame", "Cache-Control": "no-store"})
+        await res.prepare(request)
+        seen = self.bridge.jpeg_seq
+        self.bridge.viewers += 1
+        try:
+            while request.transport and not request.transport.is_closing():
+                await asyncio.sleep(0.03)
+                if self.bridge.jpeg_seq == seen:
+                    continue
+                seen, jpeg = self.bridge.jpeg_seq, self.bridge.jpeg
+                await res.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+        except ConnectionError:
+            pass
+        finally:
+            self.bridge.viewers -= 1
+        return res
+
+
+@web.middleware
+async def local_pages_only(request, handler):
+    """Refuse other websites. Without this, any open web page could drive the robot."""
+    try:
+        host = urlsplit(f"//{request.host}").hostname or ""
+        if host != "localhost":
+            ipaddress.ip_address(host)
+    except ValueError:
+        raise web.HTTPForbidden(text="Open the dashboard by its IP address or localhost.")
+    origin = request.headers.get("Origin")
+    cross_site = request.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin")
+    if cross_site or (origin and urlsplit(origin).netloc != request.host):
+        raise web.HTTPForbidden(text="Requests from other sites are refused.")
+    return await handler(request)
+
+
+def make_app(bridge, demo):
+    dash = Dashboard(bridge, demo)
+    app = web.Application(middlewares=[local_pages_only])
+    app["dash"] = dash
+
+    async def index(request):
+        return web.FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+    async def background(app):
+        tasks = [asyncio.create_task(dash.motion_loop()), asyncio.create_task(dash.broadcast_loop())]
+        yield
+        for task in tasks:
+            task.cancel()
+
+    async def shut_down(app):
+        dash.halt()
+        for client in list(dash.clients):
+            await client["ws"].close()
+        await asyncio.sleep(0.5)
+        await dash.driver.stop()
+        bridge.close()
+
+    app.router.add_get("/", index)
+    app.router.add_get("/ws", dash.websocket)
+    app.router.add_get("/camera", dash.camera)
+    app.router.add_static("/static", STATIC)
+    app.cleanup_ctx.append(background)
+    app.on_shutdown.append(shut_down)
+    return app
+
+
+def main():
+    p = argparse.ArgumentParser(description="Go2 dashboard")
+    p.add_argument("--demo", action="store_true", help="pretend robot, no ROS needed")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="0.0.0.0 lets other devices on the network control the robot (no password)")
+    p.add_argument("--port", type=int, default=8090)
+    args = p.parse_args()
+    from bridge import DemoBridge, RosBridge
+    bridge = DemoBridge() if args.demo else RosBridge()
+    shown = "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host
+    print(f"Go2 dashboard: http://{shown}:{args.port}", flush=True)
+    web.run_app(make_app(bridge, args.demo), host=args.host, port=args.port,
+                print=None, shutdown_timeout=2)
+
+
+if __name__ == "__main__":
+    main()
