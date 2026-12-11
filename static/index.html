@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go2 dashboard</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="who"><h1>Go2</h1><p id="link" role="status">Opening dashboard</p></div>
+  <form id="connect">
+    <label>Robot address <input id="ip" size="14" inputmode="decimal" autocomplete="off"></label>
+    <label class="check"><input type="checkbox" id="slam"> Build map</label>
+    <label class="check"><input type="checkbox" id="nav"> Navigation</label>
+    <button>Connect</button>
+  </form>
+  <button id="disconnect" hidden>Disconnect</button>
+  <button id="stop">Stop <kbd>Space</kbd></button>
+</header>
+<p id="notice" role="alert" hidden></p>
+
+<main>
+  <section class="camera" aria-label="Front camera">
+    <img id="camera" alt="Live view from the front camera" hidden>
+    <p id="nocamera">Camera appears here when the robot connects.</p>
+  </section>
+
+  <section class="plan" aria-label="Surroundings from above">
+    <canvas id="plan" role="img" aria-label="Lidar points around the robot, seen from above"></canvas>
+    <dl id="readings"></dl>
+  </section>
+
+  <p id="enclosure" hidden>
+    <strong>Enclosure attached.</strong>
+    <span><span class="key harm">Red</span> can damage it and is blocked.</span>
+    <span><span class="key caution">Amber</span> needs a second press.</span>
+  </p>
+
+  <section class="drive">
+    <h2>Drive</h2>
+    <div class="pad">
+      <button data-move="turnleft">Turn left<kbd>Q</kbd></button>
+      <button data-move="forward">Forward<kbd>W</kbd></button>
+      <button data-move="turnright">Turn right<kbd>E</kbd></button>
+      <button data-move="left">Left<kbd>A</kbd></button>
+      <button data-move="back">Back<kbd>S</kbd></button>
+      <button data-move="right">Right<kbd>D</kbd></button>
+    </div>
+    <p class="hint">Hold to move. Let go to stop.</p>
+    <label class="slide">Walking speed <output id="speedout"></output>
+      <input type="range" id="speed" min="0.1" max="1" step="0.05" value="0.4"></label>
+    <label class="slide">Turning speed <output id="turnout"></output>
+      <input type="range" id="turn" min="0.2" max="1.5" step="0.1" value="0.8"></label>
+    <div class="row"><span>Avoid obstacles</span>
+      <button id="avoid" role="switch" aria-checked="false">Off</button></div>
+  </section>
+
+  <div id="actions"></div>
+
+  <section class="settings">
+    <h2>Body</h2>
+    <label class="slide">Lean sideways <input type="range" class="tilt" id="roll" min="-0.5" max="0.5" step="0.05" value="0"></label>
+    <label class="slide">Nose up or down <input type="range" class="tilt" id="pitch" min="-0.5" max="0.5" step="0.05" value="0"></label>
+    <label class="slide">Twist <input type="range" class="tilt" id="yaw" min="-0.5" max="0.5" step="0.05" value="0"></label>
+    <button id="level">Level the body</button>
+    <div class="row"><span>Robot pace</span><span class="set">
+      <button data-pace="-1">Slow</button><button data-pace="0">Normal</button><button data-pace="1">Fast</button></span></div>
+  </section>
+
+  <section class="settings">
+    <h2>Light and sound</h2>
+    <label class="slide">Headlight <input type="range" id="brightness" min="0" max="10" value="0"></label>
+    <label class="slide">Volume <input type="range" id="volume" min="0" max="10" value="5"></label>
+    <div class="row"><span>Light color</span><span class="set" id="colors"></span></div>
+  </section>
+
+  <section class="log">
+    <h2>Activity</h2>
+    <ol id="log"></ol>
+    <details>
+      <summary>Custom command</summary>
+      <form id="custom">
+        <label>Service <select id="topic"></select></label>
+        <label>Command number <input id="api" type="number" min="1000" max="9999" required></label>
+        <label>Parameters <input id="parameter" placeholder='{"data": true}' autocomplete="off"></label>
+        <button>Send command</button>
+      </form>
+    </details>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
