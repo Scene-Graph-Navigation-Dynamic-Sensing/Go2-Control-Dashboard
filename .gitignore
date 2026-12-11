@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# Made by the driver's speech node when it starts in this folder
+tts_cache/
