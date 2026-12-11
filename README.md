@@ -2,6 +2,10 @@
 
 Controls the Go2 from a browser, through the `go2_ros2_sdk` driver in `~/go2_ws`.
 
+![Dashboard on a laptop: camera, lidar view from above, drive pad and action panels](docs/images/dashboard.png)
+
+Screenshots come from demo mode (`./run.sh --demo`), so the camera and room are simulated.
+
 ## Start
 
 1. Join the robot's network and close the Unitree phone app.
@@ -32,6 +36,8 @@ inside devbox.
 - `--host 0.0.0.0` lets a phone or tablet open the page. It has no password, so anyone on
   that network could drive the robot.
 
+<img src="docs/images/phone.png" width="300" alt="Dashboard on a phone: Stop on top, then camera, lidar view and drive pad">
+
 ## Enclosure
 
 `ENCLOSURE_ATTACHED = True` in `commands.py` blocks every action marked `harm` (red), also
@@ -39,6 +45,8 @@ as a custom command. Actions marked `caution` (amber) need a second press. To ch
 rating, edit the `harm` or `caution` text of that action, then restart `./run.sh`.
 The ratings are judgement, not tests with the real enclosure. The remote control and the
 Unitree app are not covered: they can still start any of these moves.
+
+![Action panels with the enclosure attached: risky moves striped red and crossed out, gentler ones amber](docs/images/enclosure-guard.png)
 
 ## Files
 
