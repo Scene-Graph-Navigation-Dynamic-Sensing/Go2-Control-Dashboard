@@ -155,25 +155,14 @@ class Dashboard:
                     if refusal != self._last_gate_refusal:
                         self._last_gate_refusal = refusal
                         self.log(self.bridge.control.get("last_refusal", "Command refused"), "warn")
-                    if self.owner and time.monotonic() - self.owner_at > 2.0:
-                        self.stopped = True
-                        self.halt()
-                        self.owner = None
-                        await self.bridge.set_enabled(False)
-                        self.log("Operator signal expired. Resume required.", "warn")
-                    if self._was_live and not self.bridge.live():
-                        self.stopped = True
-                        self.halt()
-                        await self.bridge.set_enabled(False)
+                    # Signal gaps (browser heartbeat, robot telemetry) no longer stop the
+                    # robot or need a Resume: the gate halts motion while data is missing.
+                    # Closing or reloading the page still stops it (see the socket handler).
                     self._was_live = self.bridge.live()
                     if self.bridge.control.get("enabled") is False:
                         self.stopped = True
                 if self.drive and time.monotonic() - self.drive_at > DRIVE_TIMEOUT:
-                    self.halt()
-                    if self.managed:
-                        self.stopped = True
-                        await self.bridge.set_enabled(False)
-                    self.log("Driving signal lost. Robot told to stop.", "warn")
+                    self.halt()   # no drive messages: stand still until the next one, no Resume
                 if self.stopped and not self.managed:
                     # Zero velocity on the higher-priority input holds Nav2 back.
                     self.bridge.twist(0, 0, 0)

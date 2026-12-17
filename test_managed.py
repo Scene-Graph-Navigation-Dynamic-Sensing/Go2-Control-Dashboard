@@ -46,16 +46,26 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bridge.control['enabled'])
         self.assertIsNone(self.dash.drive)
 
-    async def test_lease_loss_and_reconnect_require_resume(self):
+    async def test_signal_gaps_do_not_stop(self):
         owner = object()
         await self.dash.handle(owner, {'type': 'resume'})
-        self.dash.owner_at = time.monotonic() - 3
+        self.dash.owner_at = time.monotonic() - 3          # browser heartbeat gap
+        await self.dash.handle(owner, {'type': 'drive', 'x': 0.1})
+        self.dash.drive_at = time.monotonic() - 1          # drive messages gap
+        await asyncio.sleep(0.25)
+        self.assertFalse(self.dash.stopped)
+        self.assertIs(self.dash.owner, owner)
+        self.assertTrue(self.bridge.control['enabled'])
+        self.assertIsNone(self.dash.drive)                 # halted, ready for the next command
+
+    async def test_closing_the_page_still_stops(self):
+        await self.ws.send_json({'type': 'resume'})
         await asyncio.sleep(0.2)
+        self.assertFalse(self.dash.stopped)
+        await self.ws.close()
+        await asyncio.sleep(0.3)
         self.assertTrue(self.dash.stopped)
-        self.assertIsNone(self.dash.owner)
         self.assertFalse(self.bridge.control['enabled'])
-        await self.dash.handle(owner, {'type': 'heartbeat'})
-        self.assertTrue(self.dash.stopped)
 
     async def test_save_map_needs_jetson_setup_and_mapping(self):
         from server import Refused
