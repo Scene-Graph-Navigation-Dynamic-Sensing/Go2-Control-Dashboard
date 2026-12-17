@@ -71,6 +71,9 @@ class Bridge:
         self.path = []            # Nav2 plan, map frame, at most 200 points
         self.goal = None          # {x, y, yaw, state, text, remaining}
         self._stamps = {k: collections.deque(maxlen=200) for k in RATE_TOPICS}
+        self.task_log = collections.deque(maxlen=30)  # status messages from the planner
+        self.planner_at = 0.0                         # last status or heartbeat from it
+        self.planner_name = ""
 
     def _tick(self, label):
         self._stamps[label].append(time.monotonic())
@@ -90,6 +93,28 @@ class Bridge:
 
     def watch_depth(self, on):
         pass
+
+    def send_task(self, payload):
+        return False
+
+    def planner_online(self):
+        return time.monotonic() - self.planner_at < 5.0
+
+    def _on_task_status(self, text):
+        try:
+            status = json.loads(text)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(status, dict):
+            return
+        self.planner_at = time.monotonic()
+        self.planner_name = str(status.get("planner", ""))[:40]
+        if status.get("state") == "idle":  # heartbeat only
+            return
+        entry = {k: status[k] for k in ("id", "state", "text") if k in status}
+        entry["text"] = str(entry.get("text", ""))[:300]
+        entry["time"] = time.strftime("%H:%M:%S")
+        self.task_log.append(entry)
 
     def live(self):
         return time.monotonic() - self.last_data < 3.0
@@ -158,6 +183,10 @@ class RosBridge(Bridge):
         self.node.create_subscription(OccupancyGrid, "map", self._on_map, latched)
         self.node.create_subscription(Path, "plan", self._on_path, 1)
         self._setup_navigation()
+        self._task_pub = self.node.create_publisher(String, "/task/command", 10)
+        self._cancel_pub = self.node.create_publisher(String, "/task/cancel", 10)
+        self._String = String
+        self.node.create_subscription(String, "/task/status", lambda m: self._on_task_status(m.data), 50)
         self.node.create_timer(0.2, self._update_pose)
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
@@ -288,6 +317,13 @@ class RosBridge(Bridge):
             return False
         handle.cancel_goal_async()
         return True
+
+    def send_task(self, payload):
+        self._task_pub.publish(self._String(data=json.dumps(payload)))
+        return True
+
+    def cancel_task(self, task_id):
+        self._cancel_pub.publish(self._String(data=json.dumps({"id": task_id})))
 
     def watch_depth(self, on):
         """Subscribe to depth only while the depth view is open."""

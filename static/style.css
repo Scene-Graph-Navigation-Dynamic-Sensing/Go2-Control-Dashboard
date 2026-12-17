@@ -127,3 +127,13 @@ h3 { font-size: .95rem; margin: 10px 0 4px; color: var(--quiet); }
 .mountgrid button { grid-column: 1 / -1; }
 @media (max-width: 1100px) { .health, .files, .mount { grid-column: span 6; } }
 @media (max-width: 680px) { .health, .files, .mount { grid-column: 1 / -1; } }
+.task { grid-column: 1 / -1; display: grid; gap: 8px; }
+#taskform { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#taskform label { font-weight: 600; }
+#tasktext { flex: 1 1 320px; }
+#tasklog { list-style: none; max-height: 140px; overflow-y: auto; }
+#tasklog li { display: flex; gap: 10px; padding: 2px 0; }
+#tasklog time { color: var(--quiet); font-variant-numeric: tabular-nums; }
+#tasklog .state { font-weight: 600; min-width: 90px; }
+#tasklog .found, #tasklog .done, #tasklog .reached { color: var(--active); }
+#tasklog .failed, #tasklog .not_found { color: var(--stop); }

@@ -293,6 +293,7 @@ function show(s) {
   }
   drawPlan(s.scan, r.feet);
   if (managed) showHealth(s.health);
+  showTask(s.task);
   showMap(s);
   if (managed && s.recording !== lastRecording) { lastRecording = s.recording; send({ type: "files" }); }
 }
@@ -482,5 +483,30 @@ $("sendgoal").onclick = () => {
 };
 $("cancelgoal").onclick = () => { pending = null; send({ type: "cancel_goal" }); };
 addEventListener("keydown", (e) => { if (e.key === "Escape" && pending) { pending = null; if (state) showMap(state); } });
+
+/* Text commands: the planner reads /task/command and reports on /task/status. */
+let taskSeen = "";
+function showTask(t) {
+  if (!t) return;
+  $("planner").textContent = t.online ? `Planner online${t.planner ? ` (${t.planner})` : ""}.`
+    : "Planner offline: commands need the planner on the server (or the test planner on the Jetson).";
+  $("taskform").querySelector("button").disabled = !t.online;
+  $("canceltask").disabled = !t.id;
+  const key = JSON.stringify(t.log.at(-1) || "") + t.log.length;
+  if (key === taskSeen) return;
+  taskSeen = key;
+  $("tasklog").replaceChildren(...t.log.slice().reverse().map((e) => {
+    const li = el("li", "");
+    li.append(el("time", e.time), el("span", e.state || "", { className: `state ${e.state || ""}` }),
+              el("span", `${e.id ? `#${e.id} ` : ""}${e.text}`));
+    return li;
+  }));
+}
+$("taskform").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("tasktext").value.trim();
+  if (text && send({ type: "task", text })) $("tasktext").value = "";
+};
+$("canceltask").onclick = () => send({ type: "cancel_task" });
 
 open();

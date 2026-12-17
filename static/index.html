@@ -60,6 +60,17 @@
     <dl id="readings"></dl>
   </section>
 
+  <section class="task" id="taskpanel" aria-label="Command">
+    <form id="taskform">
+      <label for="tasktext">Ask the robot</label>
+      <input id="tasktext" maxlength="200" autocomplete="off" placeholder='e.g. "find the white vase" or "go to the kitchen table"'>
+      <button>Send</button>
+      <button type="button" id="canceltask">Cancel</button>
+    </form>
+    <p id="planner" class="hint"></p>
+    <ol id="tasklog"></ol>
+  </section>
+
   <p id="enclosure" hidden>
     <strong>Enclosure attached.</strong>
     <span><span class="key harm">Red</span> can damage it and is blocked.</span>

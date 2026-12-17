@@ -83,6 +83,26 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(key, state)
         self.assertIn('rates', state['health'])
 
+    async def test_task_needs_planner_and_text(self):
+        import json
+        from server import Refused
+        owner = object()
+        with self.assertRaisesRegex(Refused, 'planner'):
+            await self.dash.handle(owner, {'type': 'task', 'text': 'find the vase'})
+        self.bridge._on_task_status(json.dumps({'state': 'idle', 'planner': 'test'}))
+        self.assertTrue(self.bridge.planner_online())
+        for bad in ('', '   ', 'x' * 201):
+            with self.assertRaises(Refused):
+                await self.dash.handle(owner, {'type': 'task', 'text': bad})
+        sent = []
+        self.bridge.send_task = lambda payload: sent.append(payload) or True
+        await self.dash.handle(owner, {'type': 'task', 'text': '  find   the vase '})
+        self.assertEqual((sent[0]['id'], sent[0]['text']), (1, 'find the vase'))
+        self.bridge._on_task_status(json.dumps({'id': 1, 'state': 'walking', 'text': 'to table_0'}))
+        self.bridge._on_task_status('not json')
+        log = self.dash.state()['task']['log']
+        self.assertEqual([(e['id'], e['state']) for e in log], [(1, 'walking')])
+
     async def test_disconnect_latches_stop(self):
         owner = self.dash.clients[0]
         await self.dash.handle(owner, {'type': 'resume'})

@@ -122,6 +122,7 @@ class Dashboard:
         self.follow_up = None
         self.system = jetson.SystemStats() if self.managed else None
         self.mount = jetson.read_mount()
+        self.task_id = 0
 
     def log(self, text, kind="info"):
         self.event_id += 1
@@ -445,6 +446,28 @@ class Dashboard:
             raise Refused("No goal is running.")
         self.log("Goal canceled.")
 
+    # Text commands ---------------------------------------------------------------
+
+    def on_task(self, client, m):
+        text = " ".join(str(m.get("text", "")).split())
+        if not text:
+            raise Refused("Type what the robot should do.")
+        if len(text) > 200:
+            raise Refused("Keep the command under 200 characters.")
+        if not self.bridge.planner_online():
+            raise Refused("The planner is not running, so nobody would read the command.")
+        self.task_id += 1
+        self.bridge.send_task({"id": self.task_id, "text": text, "time": time.time()})
+        self.log(f"Command {self.task_id}: {text}" + (" Press Resume to let the robot move."
+                                                      if self.stopped else ""))
+
+    def on_cancel_task(self, client, m):
+        if not self.task_id:
+            raise Refused("No command was sent.")
+        self.bridge.cancel_task(self.task_id)
+        self.bridge.cancel_goal()
+        self.log(f"Command {self.task_id} canceled.")
+
     # Runs, maps and camera mount -----------------------------------------------
 
     async def _send_files(self, client):
@@ -496,6 +519,8 @@ class Dashboard:
             "nav_ready": self.driver.running() and self.driver.nav and self.bridge.navigation_ready(),
             "map": self.bridge.map_info, "pose": self.bridge.map_pose, "path": self.bridge.path,
             "goal": self.bridge.goal,
+            "task": {"online": self.bridge.planner_online(), "planner": self.bridge.planner_name,
+                     "id": self.task_id, "log": list(self.bridge.task_log)},
             "health": {"rates": self.bridge.rates(), "system": self.system.snapshot() if self.system else {}},
             "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
             "control": dict(self.bridge.control),
