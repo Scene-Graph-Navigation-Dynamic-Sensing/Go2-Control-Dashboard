@@ -427,6 +427,7 @@ class Dashboard:
             "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
             "control": dict(self.bridge.control),
             "camera_live": self.bridge.live() and time.monotonic() - self.bridge.camera_at < 3.0,
+            "zed_live": time.monotonic() - self.bridge.zed_at < 3.0,
             "scan_live": self.bridge.live() and time.monotonic() - self.bridge.scan_at < 3.0,
             "robot": dict(self.bridge.robot), "scan": self.bridge.scan if self.bridge.live()
             and time.monotonic() - self.bridge.scan_at < 3.0 else []}
@@ -510,23 +511,27 @@ class Dashboard:
             pass
 
     async def camera(self, request):
+        b = self.bridge
+        zed = request.query.get("src") == "zed"
+        frame = (lambda: (b.zed_seq, b.zed_jpeg)) if zed else (lambda: (b.jpeg_seq, b.jpeg))
+        viewers = "zed_viewers" if zed else "viewers"
         res = web.StreamResponse(headers={
             "Content-Type": "multipart/x-mixed-replace; boundary=frame", "Cache-Control": "no-store"})
         await res.prepare(request)
-        seen = self.bridge.jpeg_seq
-        self.bridge.viewers += 1
+        seen = frame()[0]
+        setattr(b, viewers, getattr(b, viewers) + 1)
         try:
             while request.transport and not request.transport.is_closing():
                 await asyncio.sleep(0.03)
-                if self.bridge.jpeg_seq == seen:
+                if frame()[0] == seen:
                     continue
-                seen, jpeg = self.bridge.jpeg_seq, self.bridge.jpeg
+                seen, jpeg = frame()
                 await res.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                 + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
         except ConnectionError:
             pass
         finally:
-            self.bridge.viewers -= 1
+            setattr(b, viewers, getattr(b, viewers) - 1)
         return res
 
 

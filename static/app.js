@@ -1,7 +1,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const el = (tag, text, props = {}) => Object.assign(document.createElement(tag), { textContent: text }, props);
-let ws = null, state = null, cameraOn = false, built = false, enclosure = false;
+let ws = null, state = null, cameraOn = false, built = false, enclosure = false, view = "go2";
 
 function send(message) {
   if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(message)); return true; }
@@ -211,6 +211,12 @@ setInterval(() => {
 }, 500);
 $("disconnect").onclick = () => send({ type: "disconnect" });
 $("savemap").onclick = () => send({ type: "save_map" });
+function pickView(v) {
+  view = v;
+  document.querySelectorAll("[data-view]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === v)));
+  if (cameraOn) { cameraOn = false; setCamera(true); }  // reopen the stream on the new source
+}
+document.querySelectorAll("[data-view]").forEach((b) => { b.onclick = () => pickView(b.dataset.view); });
 $("avoid").onclick = () => send({ type: "avoid", on: !(state && state.avoid) });
 const speeds = () => {
   $("speedout").textContent = `${(+$("speed").value).toFixed(2)} m/s`;
@@ -239,7 +245,7 @@ $("custom").onsubmit = (e) => {
 function setCamera(on) {
   if (on === cameraOn) return;
   cameraOn = on;
-  if (on) $("camera").src = `/camera?${Date.now()}`; else $("camera").removeAttribute("src");
+  if (on) $("camera").src = `/camera?src=${view}&t=${Date.now()}`; else $("camera").removeAttribute("src");
   $("camera").hidden = !on;
   $("nocamera").hidden = on;
 }
@@ -261,7 +267,9 @@ function show(s) {
   document.querySelectorAll("[data-locked]").forEach((b) => { b.disabled = !s.unlocked; });
   const unlock = $("unlock");
   if (unlock) unlock.textContent = s.unlocked ? `Lock (${s.unlocked} s)` : "Unlock";
-  setCamera(s.demo ? s.live : s.camera_live);
+  $("views").hidden = !s.zed_live;
+  if (view === "zed" && !s.zed_live) pickView("go2");
+  setCamera(s.demo ? s.live : view === "zed" ? s.zed_live : s.camera_live);
   $("nocamera").textContent = s.live ? "Camera data missing or stale." : "Camera appears here when the robot connects.";
 
   const r = s.live ? s.robot : {};

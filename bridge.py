@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 JPEG_QUALITY = [cv2.IMWRITE_JPEG_QUALITY, 75]
+ZED_TOPIC = "/zed/zed_node/rgb/color/rect/image/compressed"  # already JPEG: passed through
 
 
 def yaw_of(q):
@@ -29,6 +30,10 @@ class Bridge:
         self.control = {}
         self.camera_at = 0.0
         self.scan_at = 0.0
+        self.zed_jpeg = None
+        self.zed_seq = 0
+        self.zed_at = 0.0
+        self.zed_viewers = 0
 
     def live(self):
         return time.monotonic() - self.last_data < 3.0
@@ -50,7 +55,7 @@ class RosBridge(Bridge):
         from nav_msgs.msg import Odometry
         from rcl_interfaces.srv import SetParameters
         from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import Image, LaserScan
+        from sensor_msgs.msg import CompressedImage, Image, LaserScan
         from std_msgs.msg import String
         from std_srvs.srv import SetBool
 
@@ -77,6 +82,9 @@ class RosBridge(Bridge):
         self.node.create_subscription(LaserScan, "scan", self._on_scan, qos_profile_sensor_data)
         self.node.create_subscription(
             Image, "camera/image_raw", self._on_image, qos_profile_sensor_data)
+        self._last_zed = 0.0
+        self.node.create_subscription(
+            CompressedImage, ZED_TOPIC, self._on_zed, qos_profile_sensor_data)
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
 
@@ -111,6 +119,18 @@ class RosBridge(Bridge):
                 a = m.angle_min + i * m.angle_increment
                 points.append([round(r * math.cos(a), 2), round(r * math.sin(a), 2)])
         self.scan = points
+
+    def _on_zed(self, m):
+        now = time.monotonic()
+        self.zed_at = now
+        if not self.zed_viewers or now - self._last_zed < 1 / 16:
+            return
+        data = bytes(m.data)
+        if data[:3] != b"\xff\xd8\xff":  # only JPEG can go straight to the browser
+            return
+        self._last_zed = now
+        self.zed_jpeg = data
+        self.zed_seq += 1
 
     def _on_image(self, m):
         now = time.monotonic()

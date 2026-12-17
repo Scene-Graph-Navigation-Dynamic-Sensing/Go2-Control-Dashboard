@@ -105,3 +105,7 @@ summary { cursor: pointer; padding: 6px 0; }
   header { padding: 8px 10px; }
   #stop { flex: 1 1 100%; }
 }
+.camera { position: relative; }
+.views { position: absolute; top: 8px; left: 8px; display: flex; gap: 4px; z-index: 1; }
+.views button { padding: 4px 10px; opacity: .85; }
+.views button[aria-pressed="true"] { opacity: 1; font-weight: 600; outline: 2px solid currentColor; }
