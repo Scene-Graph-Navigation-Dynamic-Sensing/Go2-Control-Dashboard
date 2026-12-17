@@ -14,8 +14,11 @@
     <label>Robot address <input id="ip" size="14" inputmode="decimal" autocomplete="off" placeholder="Current hotspot IP" required></label>
     <label class="check"><input type="checkbox" id="slam"> Build map</label>
     <label class="check"><input type="checkbox" id="nav"> Navigation</label>
+    <label class="check"><input type="checkbox" id="zed"> ZED camera</label>
+    <label>Record <input id="record" size="10" maxlength="40" pattern="[A-Za-z0-9_\-]*" autocomplete="off" placeholder="run name" title="Empty records nothing. Letters, digits, - or _."></label>
     <button>Connect</button>
   </form>
+  <button id="savemap" hidden>Save map</button>
   <button id="disconnect" hidden>Disconnect</button>
   <button id="stop">Stop <kbd>Space</kbd></button>
 </header>

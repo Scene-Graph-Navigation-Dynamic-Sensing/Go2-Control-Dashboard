@@ -57,6 +57,18 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
         await self.dash.handle(owner, {'type': 'heartbeat'})
         self.assertTrue(self.dash.stopped)
 
+    async def test_save_map_needs_jetson_setup_and_mapping(self):
+        from server import Refused
+        owner = object()
+        with patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('DASHBOARD_SAVE_MAP_SCRIPT', None)
+            with self.assertRaises(Refused):
+                await self.dash.handle(owner, {'type': 'save_map'})
+        with patch.dict('os.environ', {'DASHBOARD_SAVE_MAP_SCRIPT': '/robot/scripts/save_map.sh'}):
+            with self.assertRaisesRegex(Refused, 'Build map'):
+                await self.dash.handle(owner, {'type': 'save_map'})
+
     async def test_disconnect_latches_stop(self):
         owner = self.dash.clients[0]
         await self.dash.handle(owner, {'type': 'resume'})
@@ -112,8 +124,22 @@ class DriverTests(unittest.IsolatedAsyncioTestCase):
                 driver = Driver(lambda *args: None)
                 await driver.start('192.168.55.77', True, True)
                 self.assertEqual(launch.call_args.args,
-                                 ('/robot/scripts/dashboard_driver.sh', '192.168.55.77', 'true', 'true'))
+                                 ('/robot/scripts/dashboard_driver.sh', '192.168.55.77', 'true', 'true', 'false'))
                 self.assertTrue(launch.call_args.kwargs['start_new_session'])
+                await asyncio.sleep(0)
+
+    async def test_managed_driver_passes_camera_and_run_name(self):
+        process = AsyncMock()
+        process.stdout.readline.return_value = b''
+        process.wait.return_value = 0
+        with patch.dict('os.environ', {'DASHBOARD_DRIVER_SCRIPT': '/robot/scripts/dashboard_driver.sh'}):
+            with patch('asyncio.create_subprocess_exec', return_value=process) as launch:
+                driver = Driver(lambda *args: None)
+                await driver.start('192.168.55.77', True, False, True, 'lab1')
+                self.assertEqual(launch.call_args.args,
+                                 ('/robot/scripts/dashboard_driver.sh', '192.168.55.77',
+                                  'true', 'false', 'true', 'lab1'))
+                self.assertEqual((driver.slam, driver.record), (True, 'lab1'))
                 await asyncio.sleep(0)
 
 

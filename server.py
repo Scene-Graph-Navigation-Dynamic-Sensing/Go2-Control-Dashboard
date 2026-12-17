@@ -7,6 +7,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import signal
 import time
 from pathlib import Path
@@ -22,6 +23,7 @@ MAX_TURN = 0.5      # rad/s
 MAX_TILT = 0.5      # rad
 DRIVE_TIMEOUT = 0.4  # s without a drive message before the robot is stopped
 UNLOCK_SECONDS = 60
+RUN_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")  # recorded runs and saved maps
 
 
 class Refused(Exception):
@@ -40,14 +42,18 @@ class Driver:
     def __init__(self, log):
         self.process = None
         self.log = log
+        self.slam = False
+        self.record = ""
 
     def running(self):
         return self.process is not None and self.process.returncode is None
 
-    async def start(self, ip, slam, nav):
+    async def start(self, ip, slam, nav, zed=False, record=""):
         flag = lambda on: "true" if on else "false"
         managed_script = os.environ.get("DASHBOARD_DRIVER_SCRIPT")
-        command = ([managed_script, ip, flag(slam), flag(nav)] if managed_script else [
+        # The ZED camera and recording exist only in the managed (Jetson) driver script.
+        extra = [flag(zed)] + ([record] if record else [])
+        command = ([managed_script, ip, flag(slam), flag(nav), *extra] if managed_script else [
             "ros2", "launch", "go2_robot_sdk", "robot.launch.py", "rviz2:=false",
             f"slam:={flag(slam)}", f"nav2:={flag(nav)}", "joystick:=false"])
         self.process = await asyncio.create_subprocess_exec(
@@ -55,6 +61,7 @@ class Driver:
             env={**os.environ, "ROBOT_IP": ip, "CONN_TYPE": "webrtc"},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True, limit=1 << 20)
+        self.slam, self.record = slam, record if managed_script else ""
         asyncio.create_task(self._read(self.process))
 
     async def _read(self, process):
@@ -352,13 +359,20 @@ class Dashboard:
             ip = str(ipaddress.IPv4Address(str(m.get("ip", "")).strip()))
         except ValueError:
             raise Refused("Enter a robot address such as 192.168.12.1.")
+        record = str(m.get("record") or "").strip()
+        if record and not RUN_NAME.fullmatch(record):
+            raise Refused("Run name: up to 40 letters, digits, - or _.")
+        if (record or m.get("zed")) and not os.environ.get("DASHBOARD_DRIVER_SCRIPT"):
+            raise Refused("The ZED camera and recording need the Jetson driver script.")
         self.busy = True
         try:
             self.avoid = False
             if self.managed:
                 self.stopped = True
             self.log(f"Starting robot driver for {ip}. Close the phone app if it is open.")
-            await self.driver.start(ip, bool(m.get("slam")), bool(m.get("nav")))
+            await self.driver.start(ip, bool(m.get("slam")), bool(m.get("nav")), bool(m.get("zed")), record)
+            if record:
+                self.log(f"Recording run '{record}'. It stops when you disconnect.")
         except FileNotFoundError:
             raise Refused("ros2 was not found. Start the dashboard with ./run.sh.")
         finally:
@@ -376,6 +390,31 @@ class Dashboard:
         finally:
             self.busy = False
 
+    async def on_save_map(self, client, m):
+        script = os.environ.get("DASHBOARD_SAVE_MAP_SCRIPT")
+        if not script:
+            raise Refused("Saving maps needs the Jetson setup.")
+        if self.busy or not self.driver.running() or not self.driver.slam:
+            raise Refused("Connect with Build map on first.")
+        name = self.driver.record or "map"
+        self.busy = True
+        try:
+            self.log(f"Saving map '{name}'.")
+            process = await asyncio.create_subprocess_exec(
+                script, name, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            try:
+                out, _ = await asyncio.wait_for(process.communicate(), 60)
+            except asyncio.TimeoutError:
+                process.kill()
+                raise Refused("Saving the map took over 60 s and was stopped.")
+            text = out.decode(errors="replace").strip()
+            print(text, flush=True)
+            if process.returncode:
+                raise Refused(f"Map not saved: {text[-200:]}")
+            self.log(f"Map '{name}' saved.")
+        finally:
+            self.busy = False
+
     # Web ------------------------------------------------------------------
 
     def state(self):
@@ -383,6 +422,8 @@ class Dashboard:
             "type": "state", "live": self.bridge.live(), "demo": self.demo,
             "driver": self.bridge.driver_running(), "owned": self.driver.running(),
             "busy": self.busy, "stopped": self.stopped, "avoid": self.avoid,
+            "mapping": self.driver.running() and self.driver.slam,
+            "recording": self.driver.record if self.driver.running() else "",
             "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
             "control": dict(self.bridge.control),
             "camera_live": self.bridge.live() and time.monotonic() - self.bridge.camera_at < 3.0,

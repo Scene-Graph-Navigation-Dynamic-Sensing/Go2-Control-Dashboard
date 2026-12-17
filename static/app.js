@@ -203,12 +203,14 @@ $("stop").onclick = () => (state && state.stopped ? send({ type: "resume" }) : s
 $("connect").onsubmit = (e) => {
   e.preventDefault();
   try { localStorage.setItem("go2RobotIP", $("ip").value.trim()); } catch (_) {}
-  send({ type: "connect", ip: $("ip").value, slam: $("slam").checked, nav: $("nav").checked });
+  send({ type: "connect", ip: $("ip").value, slam: $("slam").checked, nav: $("nav").checked,
+         zed: $("zed").checked, record: $("record").value.trim() });
 };
 setInterval(() => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "heartbeat" }));
 }, 500);
 $("disconnect").onclick = () => send({ type: "disconnect" });
+$("savemap").onclick = () => send({ type: "save_map" });
 $("avoid").onclick = () => send({ type: "avoid", on: !(state && state.avoid) });
 const speeds = () => {
   $("speedout").textContent = `${(+$("speed").value).toFixed(2)} m/s`;
@@ -245,11 +247,13 @@ function setCamera(on) {
 function show(s) {
   state = s;
   $("link").textContent = s.demo ? "Demo robot" : s.busy ? "Connecting / disconnecting"
-    : s.live ? `Connected${s.control.reason ? " · " + s.control.reason : ""}`
+    : s.live ? `Connected${s.recording ? " · recording " + s.recording : ""}${s.control.reason ? " · " + s.control.reason : ""}`
     : s.driver || s.owned ? "Waiting for robot · telemetry missing or stale" : "Not connected";
   $("connect").hidden = s.demo || s.driver || s.owned;
   $("disconnect").hidden = !s.owned;
   $("disconnect").disabled = s.busy;
+  $("savemap").hidden = !s.owned || !s.mapping;
+  $("savemap").disabled = s.busy;
   $("stop").classList.toggle("resume", s.stopped);
   $("stop").replaceChildren(...(s.stopped ? ["Resume"] : ["Stop ", el("kbd", "Space")]));
   $("avoid").setAttribute("aria-checked", s.avoid);
