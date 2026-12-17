@@ -11,7 +11,7 @@
 <header>
   <div class="who"><h1>Go2</h1><p id="link" role="status">Opening dashboard</p></div>
   <form id="connect">
-    <label>Robot address <input id="ip" size="14" inputmode="decimal" autocomplete="off"></label>
+    <label>Robot address <input id="ip" size="14" inputmode="decimal" autocomplete="off" placeholder="Current hotspot IP" required></label>
     <label class="check"><input type="checkbox" id="slam"> Build map</label>
     <label class="check"><input type="checkbox" id="nav"> Navigation</label>
     <button>Connect</button>
@@ -50,9 +50,9 @@
     </div>
     <p class="hint">Hold to move. Let go to stop.</p>
     <label class="slide">Walking speed <output id="speedout"></output>
-      <input type="range" id="speed" min="0.1" max="1" step="0.05" value="0.4"></label>
+      <input type="range" id="speed" min="0.1" max="0.2" step="0.05" value="0.2"></label>
     <label class="slide">Turning speed <output id="turnout"></output>
-      <input type="range" id="turn" min="0.2" max="1.5" step="0.1" value="0.8"></label>
+      <input type="range" id="turn" min="0.2" max="0.5" step="0.1" value="0.5"></label>
     <div class="row"><span>Avoid obstacles</span>
       <button id="avoid" role="switch" aria-checked="false">Off</button></div>
   </section>

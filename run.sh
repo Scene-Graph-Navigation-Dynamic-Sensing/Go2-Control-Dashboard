@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Start the Go2 dashboard. Run it from the normal terminal or from devbox.
-#   ./run.sh          real robot
-#   ./run.sh --demo   pretend robot
+# Native ROS startup. Demo mode needs no ROS installation.
+set -eo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-
-case " $* " in *" --demo "*) exec python3 "$here/server.py" "$@" ;; esac
-
-if [[ ! -d /opt/ros/humble ]]; then
-  exec distrobox enter devbox -- "$here/run.sh" "$@"
+case " $* " in *" --demo "*) exec "${DASHBOARD_PYTHON:-python3}" "$here/server.py" "$@" ;; esac
+if [[ -z "${ROS_DISTRO:-}" ]]; then
+  for distro in jazzy humble; do
+    if [[ -f "/opt/ros/$distro/setup.bash" ]]; then
+      source "/opt/ros/$distro/setup.bash"
+      break
+    fi
+  done
 fi
-
-source /opt/ros/humble/setup.bash
-source "$HOME/go2_ws/install/setup.bash"
-export PYTHONPATH="$HOME/go2_ws/.venv/lib/python3.10/site-packages:$PYTHONPATH"
+[[ -n "${ROS_DISTRO:-}" ]] || { echo 'ROS 2 not found; use --demo or source ROS first.' >&2; exit 1; }
+workspace="${GO2_WS:-$HOME/ros2_ws}"
+[[ -f "$workspace/install/setup.bash" ]] || { echo "Missing Go2 workspace: $workspace" >&2; exit 1; }
+source "$workspace/install/setup.bash"
+if [[ -n "${ROBOT_WS:-}" && -f "$ROBOT_WS/install/setup.bash" ]]; then
+  source "$ROBOT_WS/install/setup.bash"
+fi
 export CONN_TYPE=webrtc
-unset ROS_LOCALHOST_ONLY CYCLONEDDS_URI
-export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-export FASTRTPS_DEFAULT_PROFILES_FILE="$here/dds.xml"
-exec /usr/bin/python3 "$here/server.py" "$@"
+exec "${DASHBOARD_PYTHON:-python3}" "$here/server.py" "$@"

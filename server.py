@@ -17,8 +17,8 @@ from aiohttp import WSMsgType, web
 import commands as c
 
 STATIC = Path(__file__).parent / "static"
-MAX_LINEAR = 1.0    # m/s
-MAX_TURN = 1.5      # rad/s
+MAX_LINEAR = 0.2    # m/s
+MAX_TURN = 0.5      # rad/s
 MAX_TILT = 0.5      # rad
 DRIVE_TIMEOUT = 0.4  # s without a drive message before the robot is stopped
 UNLOCK_SECONDS = 60
@@ -46,9 +46,12 @@ class Driver:
 
     async def start(self, ip, slam, nav):
         flag = lambda on: "true" if on else "false"
-        self.process = await asyncio.create_subprocess_exec(
+        managed_script = os.environ.get("DASHBOARD_DRIVER_SCRIPT")
+        command = ([managed_script, ip, flag(slam), flag(nav)] if managed_script else [
             "ros2", "launch", "go2_robot_sdk", "robot.launch.py", "rviz2:=false",
-            f"slam:={flag(slam)}", f"nav2:={flag(nav)}",
+            f"slam:={flag(slam)}", f"nav2:={flag(nav)}", "joystick:=false"])
+        self.process = await asyncio.create_subprocess_exec(
+            *command,
             env={**os.environ, "ROBOT_IP": ip, "CONN_TYPE": "webrtc"},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True, limit=1 << 20)
@@ -87,12 +90,17 @@ class Driver:
 class Dashboard:
     def __init__(self, bridge, demo):
         self.bridge, self.demo = bridge, demo
+        self.managed = bridge.managed
+        self.owner = None
+        self.owner_at = 0.0
+        self._was_live = False
+        self._last_gate_refusal = 0
         self.clients = []
         self.events = collections.deque(maxlen=80)
         self.event_id = 0
         self.driver = Driver(self.log)
         self.busy = False          # driver is starting or stopping
-        self.stopped = False       # Stop was pressed and not yet released
+        self.stopped = self.managed  # hardware requires explicit Resume
         self.unlocked_until = 0.0
         self.avoid = False
         self.drive = None          # (x, y, yaw) while someone drives
@@ -127,13 +135,34 @@ class Dashboard:
         while True:
             await asyncio.sleep(0.1)
             try:
+                if self.managed:
+                    refusal = self.bridge.control.get("refusal_id", 0)
+                    if refusal != self._last_gate_refusal:
+                        self._last_gate_refusal = refusal
+                        self.log(self.bridge.control.get("last_refusal", "Command refused"), "warn")
+                    if self.owner and time.monotonic() - self.owner_at > 2.0:
+                        self.stopped = True
+                        self.halt()
+                        self.owner = None
+                        await self.bridge.set_enabled(False)
+                        self.log("Operator signal expired. Resume required.", "warn")
+                    if self._was_live and not self.bridge.live():
+                        self.stopped = True
+                        self.halt()
+                        await self.bridge.set_enabled(False)
+                    self._was_live = self.bridge.live()
+                    if self.bridge.control.get("enabled") is False:
+                        self.stopped = True
                 if self.drive and time.monotonic() - self.drive_at > DRIVE_TIMEOUT:
                     self.halt()
+                    if self.managed:
+                        self.stopped = True
+                        await self.bridge.set_enabled(False)
                     self.log("Driving signal lost. Robot told to stop.", "warn")
-                if self.stopped:
+                if self.stopped and not self.managed:
                     # Zero velocity on the higher-priority input holds Nav2 back.
                     self.bridge.twist(0, 0, 0)
-                elif self.drive:
+                elif self.drive and not self.stopped:
                     self.bridge.twist(*self.drive)
                 if self.stop_ticks:
                     self.stop_ticks -= 1
@@ -154,6 +183,14 @@ class Dashboard:
 
     async def handle(self, client, m):
         kind = m.get("type")
+        if kind == "heartbeat":
+            if self.owner is client:
+                self.owner_at = time.monotonic()
+            return
+        if self.managed and kind != "stop":
+            if self.owner is not None and self.owner is not client:
+                raise Refused("Another window controls the robot. Stop is available to everyone.")
+            self.owner, self.owner_at = client, time.monotonic()
         handler = getattr(self, f"on_{kind}", None) if isinstance(kind, str) else None
         if handler is None:
             raise Refused("Unknown command.")
@@ -161,14 +198,19 @@ class Dashboard:
         if asyncio.iscoroutine(result):
             await result
 
-    def on_stop(self, client, m):
+    async def on_stop(self, client, m):
         if not self.stopped:
             self.log("Stopped.", "warn")
         self.stopped = True
         self.unlocked_until = 0.0
         self.halt()
+        if self.managed and not await self.bridge.set_enabled(False):
+            self.log("Control gate did not acknowledge Stop. Use the remote control.", "warn")
 
-    def on_resume(self, client, m):
+    async def on_resume(self, client, m):
+        self.need_ready(when_stopped=True)
+        if self.managed and not await self.bridge.set_enabled(True):
+            raise Refused("Control gate is unavailable or robot telemetry is stale.")
         self.stopped = False
         self.log("Resumed.")
 
@@ -181,10 +223,11 @@ class Dashboard:
         self.need_ready()
         if self.drive and self.drive_by is not client:
             raise Refused("Another window is driving the robot.")
-        speed = number(m.get("speed", 0.4), 0.1, MAX_LINEAR)
-        turn = number(m.get("turn", 0.8), 0.2, MAX_TURN)
+        speed = number(m.get("speed", 0.2), 0.1, MAX_LINEAR)
+        turn = number(m.get("turn", 0.5), 0.2, MAX_TURN)
         self.stop_ticks = 0
-        self.drive = (x * speed, y * speed, yaw * turn)
+        norm = max(1.0, math.hypot(x, y))
+        self.drive = (x / norm * speed, y / norm * speed, yaw * turn)
         self.drive_at, self.drive_by = time.monotonic(), client
 
     def on_action(self, client, m):
@@ -213,15 +256,19 @@ class Dashboard:
                 delay, self.bridge.request, c.SPORT, api)
         self.log(f"Sent: {label}")
 
-    def on_unlock(self, client, m):
+    async def on_unlock(self, client, m):
         if m.get("on"):
             if c.ENCLOSURE_ATTACHED:
                 raise Refused("Acrobatics are blocked while the enclosure is attached.")
             self.need_ready()
+            if self.managed and not await self.bridge.set_unlocked(True):
+                raise Refused("The hardware gate did not acknowledge unlock.")
             self.unlocked_until = time.monotonic() + UNLOCK_SECONDS
             self.log(f"Acrobatics unlocked for {UNLOCK_SECONDS} seconds.", "warn")
         else:
             self.unlocked_until = 0.0
+            if self.managed:
+                await self.bridge.set_unlocked(False)
 
     def on_avoid(self, client, m):
         self.need_ready()
@@ -230,7 +277,7 @@ class Dashboard:
         on, loop = bool(m.get("on")), asyncio.get_running_loop()
 
         def finish(ok):
-            if ok:
+            if ok and not self.stopped:
                 self.bridge.request(c.AVOID, 1001, {"enable": on})
                 self.avoid = on
                 self.log(f"Sent: obstacle avoidance {'on' if on else 'off'}")
@@ -287,6 +334,10 @@ class Dashboard:
             parameter = json.loads(text) if text else None
         except ValueError:
             raise Refused('Parameters must be JSON, for example {"data": true}.')
+        if self.managed and not c.request_allowed(topic, api, parameter,
+                                                  enabled=not self.stopped,
+                                                  unlocked=self.unlocked()):
+            raise Refused("Custom command refused by the hardware command policy.")
         self.bridge.request(topic, api, parameter)
         self.log(f"Sent: custom command {api} {text}")
 
@@ -304,6 +355,8 @@ class Dashboard:
         self.busy = True
         try:
             self.avoid = False
+            if self.managed:
+                self.stopped = True
             self.log(f"Starting robot driver for {ip}. Close the phone app if it is open.")
             await self.driver.start(ip, bool(m.get("slam")), bool(m.get("nav")))
         except FileNotFoundError:
@@ -331,7 +384,11 @@ class Dashboard:
             "driver": self.bridge.driver_running(), "owned": self.driver.running(),
             "busy": self.busy, "stopped": self.stopped, "avoid": self.avoid,
             "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
-            "robot": dict(self.bridge.robot), "scan": self.bridge.scan if self.bridge.live() else []}
+            "control": dict(self.bridge.control),
+            "camera_live": self.bridge.live() and time.monotonic() - self.bridge.camera_at < 3.0,
+            "scan_live": self.bridge.live() and time.monotonic() - self.bridge.scan_at < 3.0,
+            "robot": dict(self.bridge.robot), "scan": self.bridge.scan if self.bridge.live()
+            and time.monotonic() - self.bridge.scan_at < 3.0 else []}
 
     async def broadcast_loop(self):
         while True:
@@ -366,7 +423,9 @@ class Dashboard:
         client = {"ws": ws, "seen": 0, "busy": False}
         await ws.send_json({"type": "setup", "groups": c.GROUPS, "colors": c.LIGHT_COLORS,
                             "topics": list(c.CUSTOM_TOPICS), "enclosure": c.ENCLOSURE_ATTACHED,
-                            "ip": os.environ.get("ROBOT_IP", "192.168.12.1")})
+                            "managed": self.managed,
+                            "max_linear": MAX_LINEAR, "max_turn": MAX_TURN,
+                            "ip": os.environ.get("ROBOT_IP", "")})
         self.clients.append(client)
         try:
             async for msg in ws:
@@ -384,6 +443,11 @@ class Dashboard:
                     pass
         finally:
             self.clients.remove(client)
+            if self.managed and self.owner is client:
+                self.stopped = True
+                self.halt()
+                self.owner = None
+                await self.bridge.set_enabled(False)
             if self.drive_by is client:
                 self.halt()
                 self.log("Driving window closed. Robot told to stop.", "warn")

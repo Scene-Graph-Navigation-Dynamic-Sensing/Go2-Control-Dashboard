@@ -1,7 +1,9 @@
 """Links to the robot. RosBridge talks to go2_ros2_sdk; DemoBridge fakes a robot."""
 
+import asyncio
 import json
 import math
+import os
 import threading
 import time
 
@@ -23,6 +25,10 @@ class Bridge:
         self.viewers = 0
         self.jpeg = None
         self.jpeg_seq = 0
+        self.managed = False
+        self.control = {}
+        self.camera_at = 0.0
+        self.scan_at = 0.0
 
     def live(self):
         return time.monotonic() - self.last_data < 3.0
@@ -32,6 +38,7 @@ class Bridge:
         if ok:
             self.jpeg = data.tobytes()
             self.jpeg_seq += 1
+            self.camera_at = time.monotonic()
 
 
 class RosBridge(Bridge):
@@ -44,14 +51,23 @@ class RosBridge(Bridge):
         from rcl_interfaces.srv import SetParameters
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import Image, LaserScan
+        from std_msgs.msg import String
+        from std_srvs.srv import SetBool
 
         self._rclpy, self._Twist, self._Req = rclpy, Twist, WebRtcReq
         # The web server owns Ctrl+C, so it can stop the robot before ROS closes.
         rclpy.init(signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
         self.node = rclpy.create_node("go2_dashboard")
+        self.managed = os.environ.get("GO2_MANAGED_CONTROL") == "1"
         # twist_mux ranks cmd_vel_joy above Nav2's cmd_vel, so manual driving wins.
-        self._twist_pub = self.node.create_publisher(Twist, "cmd_vel_joy", 10)
-        self._req_pub = self.node.create_publisher(WebRtcReq, "webrtc_req", 10)
+        self._twist_pub = self.node.create_publisher(
+            Twist, "/go2/input/manual" if self.managed else "cmd_vel_joy", 1)
+        self._req_pub = self.node.create_publisher(
+            WebRtcReq, "/go2/input/request" if self.managed else "webrtc_req", 10)
+        self._enable = self.node.create_client(SetBool, "/go2/control/set_enabled")
+        self._unlock = self.node.create_client(SetBool, "/go2/control/set_unlocked")
+        self._SetBool = SetBool
+        self.node.create_subscription(String, "/go2/control/status", self._on_control, 1)
         self._params = self.node.create_client(SetParameters, "/go2_driver_node/set_parameters")
         self._last_frame = 0.0
 
@@ -83,12 +99,12 @@ class RosBridge(Bridge):
                           pitch=round(math.degrees(m.rpy[1]), 1), temp=int(m.temperature))
 
     def _on_odom(self, m):
-        self.last_data = time.monotonic()
         p = m.pose.pose
         self.robot.update(x=round(p.position.x, 2), y=round(p.position.y, 2),
                           yaw=round(math.degrees(yaw_of(p.orientation)), 1))
 
     def _on_scan(self, m):
+        self.scan_at = time.monotonic()
         points = []
         for i, r in enumerate(m.ranges):
             if math.isfinite(r) and m.range_min <= r <= min(m.range_max, 8.0):
@@ -98,10 +114,63 @@ class RosBridge(Bridge):
 
     def _on_image(self, m):
         now = time.monotonic()
+        if m.encoding in ("rgb8", "bgr8", "rgba8", "bgra8"):
+            self.camera_at = now
         if not self.viewers or now - self._last_frame < 1 / 16:
             return
         self._last_frame = now
-        self._set_frame(np.frombuffer(m.data, np.uint8).reshape(m.height, m.width, 3))
+        if m.encoding not in ("rgb8", "bgr8", "rgba8", "bgra8"):
+            return
+        channels = 4 if "a8" in m.encoding else 3
+        if m.step < m.width * channels or len(m.data) < m.height * m.step:
+            return
+        rows = np.frombuffer(m.data, np.uint8).reshape(m.height, m.step)
+        frame = rows[:, :m.width * channels].reshape(m.height, m.width, channels)
+        conversion = {"rgb8": cv2.COLOR_RGB2BGR, "rgba8": cv2.COLOR_RGBA2BGR,
+                      "bgra8": cv2.COLOR_BGRA2BGR}.get(m.encoding)
+        if conversion is not None:
+            frame = cv2.cvtColor(frame, conversion)
+        self._set_frame(frame)
+
+    def _on_control(self, msg):
+        try:
+            self.control = json.loads(msg.data)
+        except (TypeError, ValueError):
+            self.control = {}
+
+    async def set_enabled(self, enabled):
+        success = await self._set_flag(self._enable, enabled)
+        if success:
+            self.control = {**self.control, "enabled": enabled}
+        return success
+
+    async def set_unlocked(self, unlocked):
+        return await self._set_flag(self._unlock, unlocked)
+
+    async def _set_flag(self, client, enabled):
+        if not self.managed:
+            return True
+        if not client.service_is_ready():
+            return False
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        future = client.call_async(self._SetBool.Request(data=enabled))
+
+        def done(f):
+            try:
+                success = f.result().success
+            except Exception:
+                success = False
+            def deliver():
+                if not result.done():
+                    result.set_result(success)
+            loop.call_soon_threadsafe(deliver)
+        future.add_done_callback(done)
+        try:
+            success = await asyncio.wait_for(result, 2.0)
+        except asyncio.TimeoutError:
+            return False
+        return success
 
     def driver_running(self):
         return "go2_driver_node" in self.node.get_node_names()
@@ -168,6 +237,7 @@ class DemoBridge(Bridge):
                 roll=round(math.sin(t) * 0.6, 1), pitch=round(math.cos(t) * 0.8, 1), temp=41,
                 x=round(x, 2), y=round(y, 2), yaw=round(math.degrees(self._pose[2]), 1))
             self.scan = self._room()
+            self.scan_at = time.monotonic()
             if self.viewers:
                 self._draw(t)
 

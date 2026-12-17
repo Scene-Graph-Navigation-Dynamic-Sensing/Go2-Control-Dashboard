@@ -120,3 +120,52 @@ def custom_motion_ok(api):
 CUSTOM_TOPICS = {"Motion": SPORT, "Obstacle avoidance": AVOID, "Light and volume": VUI}
 
 LIGHT_COLORS = ["white", "red", "yellow", "blue", "green", "cyan", "purple"]
+
+
+def request_allowed(topic, api, parameter, *, enabled, unlocked=False):
+    """Shared dashboard/gate rules for the complete original command catalog.
+
+    `parameter` is decoded JSON. Physical velocity caps and expiry are enforced
+    separately by the hardware gate, including custom movement requests.
+    """
+    import math
+
+    if isinstance(api, bool) or not isinstance(api, int) or not 1000 <= api <= 9999:
+        return False
+    if topic == SPORT and api == STOP_MOVE:
+        return parameter is None or parameter == {}
+    if topic == VUI:
+        return True  # Original light/sound and custom VUI controls.
+    if topic == AVOID:
+        if api == 1003:
+            if not isinstance(parameter, dict) or set(parameter) - {"x", "y", "yaw", "mode"}:
+                return False
+            values = [parameter.get(k, 0) for k in ("x", "y", "yaw")]
+            valid = all(not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+                        for v in values)
+            return valid and parameter.get("mode", 0) == 0 and (enabled or not any(values))
+        if not enabled or not isinstance(parameter, dict):
+            return False
+        key = {1001: "enable", 1004: "is_remote_commands_from_api"}.get(api)
+        return key is not None and set(parameter) == {key} and isinstance(parameter[key], bool)
+    if topic != SPORT:
+        return False
+    if api == 1007:  # Body tilt sliders.
+        return enabled and isinstance(parameter, dict) and set(parameter) == {"x", "y", "z"} and all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and abs(v) <= 0.5
+            for v in parameter.values())
+    if api == 1015:
+        return enabled and isinstance(parameter, dict) and set(parameter) == {"data"} and type(parameter["data"]) is int and parameter["data"] in (-1, 0, 1)
+    action = next((a for a in ACTIONS.values() if a["api"] == api), None)
+    if action is not None:
+        off = action.get("kind") == "switch" and parameter == {"data": False}
+        if not enabled and not action.get("when_stopped", False):
+            return False
+        if (blocked(action) or (action["locked"] and not unlocked)) and not off:
+            return False
+        if action.get("kind") == "switch":
+            return isinstance(parameter, dict) and set(parameter) == {"data"} and type(parameter["data"]) is bool
+        return parameter is None or parameter == {}
+    if api in (1026, 1034, 2055):
+        return enabled
+    return enabled and not ENCLOSURE_ATTACHED and unlocked

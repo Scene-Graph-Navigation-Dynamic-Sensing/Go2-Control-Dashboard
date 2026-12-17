@@ -40,7 +40,7 @@ async def main():
 
     assert await say(type="drive", x=5, y=0, yaw=0, speed=9) is None
     moves = [s for s in bridge.sent if s[0] == "twist"]
-    assert moves and all(m == ("twist", 1.0, 0.0, 0.0) for m in moves), moves
+    assert moves and all(m == ("twist", 0.2, 0.0, 0.0) for m in moves), moves
     print("ok  speed is capped")
 
     bridge.sent.clear()

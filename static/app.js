@@ -18,7 +18,7 @@ function notify(text) {
 }
 
 function open() {
-  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   ws.onmessage = (event) => {
     const m = JSON.parse(event.data);
     if (m.type === "setup") build(m);
@@ -38,10 +38,17 @@ function open() {
 function build(setup) {
   if (built) return;
   built = true;
-  $("ip").value = setup.ip;
+  try { $("ip").value = localStorage.getItem("go2RobotIP") || setup.ip; }
+  catch (_) { $("ip").value = setup.ip; }
+  $("speed").max = setup.max_linear;
+  $("turn").max = setup.max_turn;
+  $("speed").value = Math.min(+$("speed").value, setup.max_linear);
+  $("turn").value = Math.min(+$("turn").value, setup.max_turn);
+  speeds();
   enclosure = setup.enclosure;
   $("enclosure").hidden = !enclosure;
   for (const group of setup.groups) {
+    const actions = group.actions;
     const section = el("section", "");
     section.append(el("h2", group.title));
     const allBlocked = enclosure && group.actions.every((a) => a.harm);
@@ -55,7 +62,7 @@ function build(setup) {
       section.append(lock);
     }
     const keys = el("div", "", { className: "keys" });
-    for (const action of group.actions) keys.append(actionKey(action, group.locked));
+    for (const action of actions) keys.append(actionKey(action, group.locked));
     section.append(keys);
     $("actions").append(section);
   }
@@ -195,8 +202,12 @@ $("stop").onclick = () => (state && state.stopped ? send({ type: "resume" }) : s
 /* Other controls */
 $("connect").onsubmit = (e) => {
   e.preventDefault();
+  try { localStorage.setItem("go2RobotIP", $("ip").value.trim()); } catch (_) {}
   send({ type: "connect", ip: $("ip").value, slam: $("slam").checked, nav: $("nav").checked });
 };
+setInterval(() => {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "heartbeat" }));
+}, 500);
 $("disconnect").onclick = () => send({ type: "disconnect" });
 $("avoid").onclick = () => send({ type: "avoid", on: !(state && state.avoid) });
 const speeds = () => {
@@ -233,8 +244,9 @@ function setCamera(on) {
 
 function show(s) {
   state = s;
-  $("link").textContent = s.demo ? "Demo robot" : s.live ? "Connected"
-    : s.driver || s.owned ? "Driver running, waiting for robot data" : "Not connected";
+  $("link").textContent = s.demo ? "Demo robot" : s.busy ? "Connecting / disconnecting"
+    : s.live ? `Connected${s.control.reason ? " · " + s.control.reason : ""}`
+    : s.driver || s.owned ? "Waiting for robot · telemetry missing or stale" : "Not connected";
   $("connect").hidden = s.demo || s.driver || s.owned;
   $("disconnect").hidden = !s.owned;
   $("disconnect").disabled = s.busy;
@@ -245,7 +257,8 @@ function show(s) {
   document.querySelectorAll("[data-locked]").forEach((b) => { b.disabled = !s.unlocked; });
   const unlock = $("unlock");
   if (unlock) unlock.textContent = s.unlocked ? `Lock (${s.unlocked} s)` : "Unlock";
-  setCamera(s.live);
+  setCamera(s.demo ? s.live : s.camera_live);
+  $("nocamera").textContent = s.live ? "Camera data missing or stale." : "Camera appears here when the robot connects.";
 
   const r = s.live ? s.robot : {};
   const fmt = (v, unit) => (v === undefined ? "–" : `${v}${unit}`);
