@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from aiohttp import WSMsgType, web
 
 import commands as c
+import jetson
 
 STATIC = Path(__file__).parent / "static"
 MAX_LINEAR = 0.2    # m/s
@@ -43,17 +44,20 @@ class Driver:
         self.process = None
         self.log = log
         self.slam = False
+        self.nav = False
         self.record = ""
+        self.localize = ""
 
     def running(self):
         return self.process is not None and self.process.returncode is None
 
-    async def start(self, ip, slam, nav, zed=False, record=""):
+    async def start(self, ip, slam, nav, zed=False, record="", localize=""):
         flag = lambda on: "true" if on else "false"
         managed_script = os.environ.get("DASHBOARD_DRIVER_SCRIPT")
-        # The ZED camera and recording exist only in the managed (Jetson) driver script.
-        extra = [flag(zed)] + ([record] if record else [])
-        command = ([managed_script, ip, flag(slam), flag(nav), *extra] if managed_script else [
+        # The ZED camera, recording and saved maps exist only in the managed (Jetson) driver script.
+        named = [f"slam={flag(slam)}", f"nav2={flag(nav)}", f"zed={flag(zed)}",
+                 f"record={record}", f"map={localize}"]
+        command = ([managed_script, ip, *named] if managed_script else [
             "ros2", "launch", "go2_robot_sdk", "robot.launch.py", "rviz2:=false",
             f"slam:={flag(slam)}", f"nav2:={flag(nav)}", "joystick:=false"])
         self.process = await asyncio.create_subprocess_exec(
@@ -61,7 +65,8 @@ class Driver:
             env={**os.environ, "ROBOT_IP": ip, "CONN_TYPE": "webrtc"},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True, limit=1 << 20)
-        self.slam, self.record = slam, record if managed_script else ""
+        self.slam, self.nav = slam, nav
+        self.record, self.localize = (record, localize) if managed_script else ("", "")
         asyncio.create_task(self._read(self.process))
 
     async def _read(self, process):
@@ -115,6 +120,8 @@ class Dashboard:
         self.drive_by = None
         self.stop_ticks = 0
         self.follow_up = None
+        self.system = jetson.SystemStats() if self.managed else None
+        self.mount = jetson.read_mount()
 
     def log(self, text, kind="info"):
         self.event_id += 1
@@ -194,7 +201,7 @@ class Dashboard:
             if self.owner is client:
                 self.owner_at = time.monotonic()
             return
-        if self.managed and kind != "stop":
+        if self.managed and kind not in ("stop", "files"):
             if self.owner is not None and self.owner is not client:
                 raise Refused("Another window controls the robot. Stop is available to everyone.")
             self.owner, self.owner_at = client, time.monotonic()
@@ -362,15 +369,21 @@ class Dashboard:
         record = str(m.get("record") or "").strip()
         if record and not RUN_NAME.fullmatch(record):
             raise Refused("Run name: up to 40 letters, digits, - or _.")
-        if (record or m.get("zed")) and not os.environ.get("DASHBOARD_DRIVER_SCRIPT"):
-            raise Refused("The ZED camera and recording need the Jetson driver script.")
+        mode = m.get("mode") or ("map" if m.get("slam") else "free")
+        if mode not in ("free", "map", "localize"):
+            raise Refused("Unknown map mode.")
+        localize = str(m.get("map") or "").strip() if mode == "localize" else ""
+        if mode == "localize" and not jetson.map_exists(localize):
+            raise Refused("Pick a saved map to localize on.")
+        if (record or m.get("zed") or localize) and not os.environ.get("DASHBOARD_DRIVER_SCRIPT"):
+            raise Refused("The ZED camera, recording and saved maps need the Jetson driver script.")
         self.busy = True
         try:
             self.avoid = False
             if self.managed:
                 self.stopped = True
             self.log(f"Starting robot driver for {ip}. Close the phone app if it is open.")
-            await self.driver.start(ip, bool(m.get("slam")), bool(m.get("nav")), bool(m.get("zed")), record)
+            await self.driver.start(ip, mode == "map", bool(m.get("nav")), bool(m.get("zed")), record, localize)
             if record:
                 self.log(f"Recording run '{record}'. It stops when you disconnect.")
         except FileNotFoundError:
@@ -415,6 +428,60 @@ class Dashboard:
         finally:
             self.busy = False
 
+    # Navigation goals -------------------------------------------------------
+
+    def on_goal(self, client, m):
+        if not self.driver.running() or not self.driver.nav:
+            raise Refused("Connect with Navigation on first.")
+        x, y = number(m.get("x"), -500, 500), number(m.get("y"), -500, 500)
+        yaw = number(m.get("yaw"), -math.pi, math.pi)
+        if not self.bridge.send_goal(x, y, yaw):
+            raise Refused("Nav2 is not ready yet. Wait a few seconds.")
+        self.log(f"Goal sent: {x:.2f}, {y:.2f} m." + (" Press Resume to let the robot move."
+                                                      if self.stopped else ""))
+
+    def on_cancel_goal(self, client, m):
+        if not self.bridge.cancel_goal():
+            raise Refused("No goal is running.")
+        self.log("Goal canceled.")
+
+    # Runs, maps and camera mount -----------------------------------------------
+
+    async def _send_files(self, client):
+        await client["ws"].send_json({
+            "type": "files", "runs": jetson.list_runs(), "maps": jetson.list_maps(),
+            "free": jetson.disk_free(), "mount": self.mount,
+            "active_run": jetson.active_run(self.driver.record if self.driver.running() else "")})
+
+    async def on_files(self, client, m):
+        await self._send_files(client)
+
+    async def on_delete_run(self, client, m):
+        active = jetson.active_run(self.driver.record) if self.driver.running() else None
+        try:
+            jetson.delete_run(str(m.get("name", "")), active)
+        except jetson.Refused as e:
+            raise Refused(str(e))
+        self.log(f"Run {m.get('name')} deleted.")
+        await self._send_files(client)
+
+    async def on_delete_map(self, client, m):
+        in_use = self.driver.localize if self.driver.running() else None
+        try:
+            jetson.delete_map(str(m.get("name", "")), in_use)
+        except jetson.Refused as e:
+            raise Refused(str(e))
+        self.log(f"Map {m.get('name')} deleted.")
+        await self._send_files(client)
+
+    async def on_mount(self, client, m):
+        try:
+            self.mount = jetson.write_mount(m.get("values"))
+        except jetson.Refused as e:
+            raise Refused(str(e))
+        self.log("Camera mount saved. It applies from the next Connect with the ZED camera.")
+        await self._send_files(client)
+
     # Web ------------------------------------------------------------------
 
     def state(self):
@@ -424,6 +491,12 @@ class Dashboard:
             "busy": self.busy, "stopped": self.stopped, "avoid": self.avoid,
             "mapping": self.driver.running() and self.driver.slam,
             "recording": self.driver.record if self.driver.running() else "",
+            "localize": self.driver.localize if self.driver.running() else "",
+            "nav": self.driver.running() and self.driver.nav,
+            "nav_ready": self.driver.running() and self.driver.nav and self.bridge.navigation_ready(),
+            "map": self.bridge.map_info, "pose": self.bridge.map_pose, "path": self.bridge.path,
+            "goal": self.bridge.goal,
+            "health": {"rates": self.bridge.rates(), "system": self.system.snapshot() if self.system else {}},
             "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
             "control": dict(self.bridge.control),
             "camera_live": self.bridge.live() and time.monotonic() - self.bridge.camera_at < 3.0,
@@ -512,14 +585,18 @@ class Dashboard:
 
     async def camera(self, request):
         b = self.bridge
-        zed = request.query.get("src") == "zed"
-        frame = (lambda: (b.zed_seq, b.zed_jpeg)) if zed else (lambda: (b.jpeg_seq, b.jpeg))
-        viewers = "zed_viewers" if zed else "viewers"
+        src = request.query.get("src", "go2")
+        frame, viewers = {
+            "zed": (lambda: (b.zed_seq, b.zed_jpeg), "zed_viewers"),
+            "depth": (lambda: (b.depth_seq, b.depth_jpeg), "depth_viewers"),
+        }.get(src, (lambda: (b.jpeg_seq, b.jpeg), "viewers"))
         res = web.StreamResponse(headers={
             "Content-Type": "multipart/x-mixed-replace; boundary=frame", "Cache-Control": "no-store"})
         await res.prepare(request)
         seen = frame()[0]
         setattr(b, viewers, getattr(b, viewers) + 1)
+        if src == "depth":
+            b.watch_depth(True)
         try:
             while request.transport and not request.transport.is_closing():
                 await asyncio.sleep(0.03)
@@ -532,7 +609,15 @@ class Dashboard:
             pass
         finally:
             setattr(b, viewers, getattr(b, viewers) - 1)
+            if src == "depth" and not b.depth_viewers:
+                b.watch_depth(False)
         return res
+
+    async def map_image(self, request):
+        if not self.bridge.map_png:
+            raise web.HTTPNotFound()
+        return web.Response(body=self.bridge.map_png, content_type="image/png",
+                            headers={"Cache-Control": "no-store"})
 
 
 @web.middleware
@@ -571,11 +656,14 @@ def make_app(bridge, demo):
             await client["ws"].close()
         await asyncio.sleep(0.5)
         await dash.driver.stop()
+        if dash.system:
+            dash.system.close()
         bridge.close()
 
     app.router.add_get("/", index)
     app.router.add_get("/ws", dash.websocket)
     app.router.add_get("/camera", dash.camera)
+    app.router.add_get("/map.png", dash.map_image)
     app.router.add_static("/static", STATIC)
     app.cleanup_ctx.append(background)
     app.on_shutdown.append(shut_down)

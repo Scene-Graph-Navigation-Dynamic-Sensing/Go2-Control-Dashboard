@@ -1,6 +1,7 @@
 """Links to the robot. RosBridge talks to go2_ros2_sdk; DemoBridge fakes a robot."""
 
 import asyncio
+import collections
 import json
 import math
 import os
@@ -12,6 +13,33 @@ import numpy as np
 
 JPEG_QUALITY = [cv2.IMWRITE_JPEG_QUALITY, 75]
 ZED_TOPIC = "/zed/zed_node/rgb/color/rect/image/compressed"  # already JPEG: passed through
+DEPTH_TOPIC = "/zed/zed_node/depth/depth_registered"
+DEPTH_MAX_M = 5.0  # colour scale of the depth view
+# Rates shown in the health panel, by label.
+RATE_TOPICS = {"zed": ZED_TOPIC, "depth": "/zed/zed_node/depth/camera_info", "odom": "odom",
+               "lidar": "point_cloud2", "scan": "scan"}
+
+
+def map_png(width, height, data):
+    """OccupancyGrid cells -> PNG bytes: free white, occupied dark, unknown grey. Row 0 is the top (max y)."""
+    grid = np.asarray(data, dtype=np.int16).reshape(height, width)
+    img = np.full(grid.shape, 205, np.uint8)
+    img[(grid >= 0) & (grid < 25)] = 254
+    known = grid >= 25
+    img[known] = (254 - np.clip(grid[known], 0, 100) * 2.2).astype(np.uint8)
+    ok, png = cv2.imencode(".png", np.flipud(img))
+    return png.tobytes() if ok else None
+
+
+def depth_jpeg(depth_m):
+    """Depth in metres -> colour JPEG (near warm, far cool), invalid black."""
+    valid = np.isfinite(depth_m) & (depth_m > 0)
+    scaled = np.zeros(depth_m.shape, np.uint8)
+    scaled[valid] = (255 - np.clip(depth_m[valid] / DEPTH_MAX_M, 0, 1) * 255).astype(np.uint8)
+    img = cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)
+    img[~valid] = 0
+    ok, data = cv2.imencode(".jpg", img, JPEG_QUALITY)
+    return data.tobytes() if ok else None
 
 
 def yaw_of(q):
@@ -34,6 +62,34 @@ class Bridge:
         self.zed_seq = 0
         self.zed_at = 0.0
         self.zed_viewers = 0
+        self.depth_jpeg = None
+        self.depth_seq = 0
+        self.depth_viewers = 0
+        self.map_png = None
+        self.map_info = None      # {seq, resolution, x, y, width, height}
+        self.map_pose = None      # [x, y, yaw] of base_link in the map frame
+        self.path = []            # Nav2 plan, map frame, at most 200 points
+        self.goal = None          # {x, y, yaw, state, text, remaining}
+        self._stamps = {k: collections.deque(maxlen=200) for k in RATE_TOPICS}
+
+    def _tick(self, label):
+        self._stamps[label].append(time.monotonic())
+
+    def rates(self):
+        now = time.monotonic()
+        return {k: round(sum(1 for t in d if now - t < 3.0) / 3.0, 1) for k, d in self._stamps.items()}
+
+    def navigation_ready(self):
+        return False
+
+    def send_goal(self, x, y, yaw):
+        return False
+
+    def cancel_goal(self):
+        return False
+
+    def watch_depth(self, on):
+        pass
 
     def live(self):
         return time.monotonic() - self.last_data < 3.0
@@ -55,7 +111,9 @@ class RosBridge(Bridge):
         from nav_msgs.msg import Odometry
         from rcl_interfaces.srv import SetParameters
         from rclpy.qos import qos_profile_sensor_data
-        from sensor_msgs.msg import CompressedImage, Image, LaserScan
+        from nav_msgs.msg import OccupancyGrid, Path
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from sensor_msgs.msg import CameraInfo, CompressedImage, Image, LaserScan, PointCloud2
         from std_msgs.msg import String
         from std_srvs.srv import SetBool
 
@@ -85,6 +143,22 @@ class RosBridge(Bridge):
         self._last_zed = 0.0
         self.node.create_subscription(
             CompressedImage, ZED_TOPIC, self._on_zed, qos_profile_sensor_data)
+        # Lidar rate only: the cloud itself is not read here.
+        self.node.create_subscription(
+            PointCloud2, "point_cloud2", lambda m: self._tick("lidar"), qos_profile_sensor_data)
+        # Depth rate from its small camera_info, so the 1 MB images are not read for it.
+        self.node.create_subscription(
+            CameraInfo, RATE_TOPICS["depth"], lambda m: self._tick("depth"), qos_profile_sensor_data)
+        # Depth is 1 MB a frame: subscribed only while someone watches the depth view.
+        self._Image, self._sensor_qos = Image, qos_profile_sensor_data
+        self._depth_sub, self._last_depth = None, 0.0
+        self._lock = threading.Lock()
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.node.create_subscription(OccupancyGrid, "map", self._on_map, latched)
+        self.node.create_subscription(Path, "plan", self._on_path, 1)
+        self._setup_navigation()
+        self.node.create_timer(0.2, self._update_pose)
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
 
@@ -107,12 +181,14 @@ class RosBridge(Bridge):
                           pitch=round(math.degrees(m.rpy[1]), 1), temp=int(m.temperature))
 
     def _on_odom(self, m):
+        self._tick("odom")
         p = m.pose.pose
         self.robot.update(x=round(p.position.x, 2), y=round(p.position.y, 2),
                           yaw=round(math.degrees(yaw_of(p.orientation)), 1))
 
     def _on_scan(self, m):
         self.scan_at = time.monotonic()
+        self._tick("scan")
         points = []
         for i, r in enumerate(m.ranges):
             if math.isfinite(r) and m.range_min <= r <= min(m.range_max, 8.0):
@@ -120,9 +196,125 @@ class RosBridge(Bridge):
                 points.append([round(r * math.cos(a), 2), round(r * math.sin(a), 2)])
         self.scan = points
 
+    def _setup_navigation(self):
+        import tf2_ros
+        from nav2_msgs.action import NavigateToPose
+        from rclpy.action import ActionClient
+        from rclpy.time import Time
+        self._Time = Time
+        self._tf = tf2_ros.Buffer()
+        self._tf_listener = tf2_ros.TransformListener(self._tf, self.node, spin_thread=False)
+        self._NavigateToPose = NavigateToPose
+        self._nav = ActionClient(self.node, NavigateToPose, "navigate_to_pose")
+        self._goal_handle = None
+
+    def _update_pose(self):
+        try:
+            t = self._tf.lookup_transform("map", "base_link", self._Time())
+        except Exception:
+            self.map_pose = None
+            return
+        p, q = t.transform.translation, t.transform.rotation
+        self.map_pose = [round(p.x, 3), round(p.y, 3), round(yaw_of(q), 3)]
+
+    def _on_map(self, m):
+        png = map_png(m.info.width, m.info.height, m.data)
+        if png is None:
+            return
+        o = m.info.origin
+        seq = (self.map_info or {}).get("seq", 0) + 1
+        self.map_png = png
+        self.map_info = {"seq": seq, "resolution": m.info.resolution, "width": m.info.width,
+                         "height": m.info.height, "x": o.position.x, "y": o.position.y,
+                         "yaw": yaw_of(o.orientation)}
+
+    def _on_path(self, m):
+        points = [(p.pose.position.x, p.pose.position.y) for p in m.poses]
+        step = max(1, len(points) // 200)
+        self.path = [[round(x, 2), round(y, 2)] for x, y in points[::step]]
+
+    def navigation_ready(self):
+        return self._nav.server_is_ready()
+
+    def send_goal(self, x, y, yaw):
+        from geometry_msgs.msg import PoseStamped
+        if not self._nav.server_is_ready():
+            return False
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.pose.position.x, pose.pose.position.y = float(x), float(y)
+        pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        goal = self._NavigateToPose.Goal(pose=pose)
+        self.goal = {"x": round(x, 2), "y": round(y, 2), "yaw": round(yaw, 2),
+                     "state": "sent", "text": "Goal sent", "remaining": None}
+        future = self._nav.send_goal_async(goal, feedback_callback=self._on_feedback)
+        future.add_done_callback(self._on_accepted)
+        return True
+
+    def _on_accepted(self, future):
+        try:
+            handle = future.result()
+        except Exception as e:
+            self.goal = {**(self.goal or {}), "state": "failed", "text": f"Goal not sent: {e}"}
+            return
+        if not handle.accepted:
+            self.goal = {**(self.goal or {}), "state": "failed", "text": "Nav2 refused the goal"}
+            return
+        self._goal_handle = handle
+        self.goal = {**(self.goal or {}), "state": "active", "text": "Walking to the goal"}
+        handle.get_result_async().add_done_callback(self._on_result)
+
+    def _on_feedback(self, feedback):
+        if self.goal and self.goal.get("state") == "active":
+            self.goal = {**self.goal, "remaining": round(feedback.feedback.distance_remaining, 2)}
+
+    def _on_result(self, future):
+        from action_msgs.msg import GoalStatus
+        try:
+            status = future.result().status
+        except Exception:
+            status = GoalStatus.STATUS_UNKNOWN
+        text = {GoalStatus.STATUS_SUCCEEDED: ("reached", "Goal reached"),
+                GoalStatus.STATUS_CANCELED: ("canceled", "Goal canceled"),
+                GoalStatus.STATUS_ABORTED: ("failed", "Nav2 gave up on the goal")}
+        state, message = text.get(status, ("failed", f"Goal ended (status {status})"))
+        self.goal = {**(self.goal or {}), "state": state, "text": message}
+        self._goal_handle = None
+
+    def cancel_goal(self):
+        handle = self._goal_handle
+        if handle is None:
+            return False
+        handle.cancel_goal_async()
+        return True
+
+    def watch_depth(self, on):
+        """Subscribe to depth only while the depth view is open."""
+        with self._lock:
+            if on and self._depth_sub is None:
+                self._depth_sub = self.node.create_subscription(
+                    self._Image, DEPTH_TOPIC, self._on_depth, self._sensor_qos)
+            elif not on and self._depth_sub is not None:
+                self.node.destroy_subscription(self._depth_sub)
+                self._depth_sub = None
+
+    def _on_depth(self, m):
+        now = time.monotonic()
+        if now - self._last_depth < 1 / 8 or m.encoding != "32FC1":
+            return
+        self._last_depth = now
+        rows = np.frombuffer(m.data, np.uint8).reshape(m.height, m.step)
+        depth = rows[:, :m.width * 4].copy().view("<f4").reshape(m.height, m.width)
+        data = depth_jpeg(depth)
+        if data:
+            self.depth_jpeg = data
+            self.depth_seq += 1
+
     def _on_zed(self, m):
         now = time.monotonic()
         self.zed_at = now
+        self._tick("zed")
         if not self.zed_viewers or now - self._last_zed < 1 / 16:
             return
         data = bytes(m.data)

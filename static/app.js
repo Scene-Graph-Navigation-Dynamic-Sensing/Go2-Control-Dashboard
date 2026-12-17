@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id);
 const el = (tag, text, props = {}) => Object.assign(document.createElement(tag), { textContent: text }, props);
 let ws = null, state = null, cameraOn = false, built = false, enclosure = false, view = "go2";
+let managed = false, tab = "near", lastRecording = null;
 
 function send(message) {
   if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(message)); return true; }
@@ -23,6 +24,7 @@ function open() {
     const m = JSON.parse(event.data);
     if (m.type === "setup") build(m);
     else if (m.type === "state") show(m);
+    else if (m.type === "files") showFiles(m);
     else if (m.type === "refused") { releaseAll(); notify(m.text); }
   };
   ws.onclose = () => {
@@ -72,6 +74,9 @@ function build(setup) {
     $("colors").append(button);
   }
   for (const topic of setup.topics) $("topic").append(el("option", topic));
+  managed = setup.managed;
+  for (const id of ["healthpanel", "filespanel", "mountpanel"]) $(id).hidden = !managed;
+  if (managed) send({ type: "files" });
 }
 
 /* Enclosure rules: red explains why it is blocked, amber runs on the second press. */
@@ -203,8 +208,8 @@ $("stop").onclick = () => (state && state.stopped ? send({ type: "resume" }) : s
 $("connect").onsubmit = (e) => {
   e.preventDefault();
   try { localStorage.setItem("go2RobotIP", $("ip").value.trim()); } catch (_) {}
-  send({ type: "connect", ip: $("ip").value, slam: $("slam").checked, nav: $("nav").checked,
-         zed: $("zed").checked, record: $("record").value.trim() });
+  send({ type: "connect", ip: $("ip").value, mode: $("mode").value, map: $("mapname").value,
+         nav: $("nav").checked, zed: $("zed").checked, record: $("record").value.trim() });
 };
 setInterval(() => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "heartbeat" }));
@@ -268,8 +273,8 @@ function show(s) {
   const unlock = $("unlock");
   if (unlock) unlock.textContent = s.unlocked ? `Lock (${s.unlocked} s)` : "Unlock";
   $("views").hidden = !s.zed_live;
-  if (view === "zed" && !s.zed_live) pickView("go2");
-  setCamera(s.demo ? s.live : view === "zed" ? s.zed_live : s.camera_live);
+  if (view !== "go2" && !s.zed_live) pickView("go2");
+  setCamera(s.demo ? s.live : view === "go2" ? s.camera_live : s.zed_live);
   $("nocamera").textContent = s.live ? "Camera data missing or stale." : "Camera appears here when the robot connects.";
 
   const r = s.live ? s.robot : {};
@@ -287,6 +292,9 @@ function show(s) {
     while ($("log").children.length > 80) $("log").lastChild.remove();
   }
   drawPlan(s.scan, r.feet);
+  if (managed) showHealth(s.health);
+  showMap(s);
+  if (managed && s.recording !== lastRecording) { lastRecording = s.recording; send({ type: "files" }); }
 }
 
 /* Robot from above: nose points up, foot discs grow with load. */
@@ -320,5 +328,159 @@ function drawPlan(scan, feet) {
     g.beginPath(); g.arc(px, py, 3 + force / 18, 0, 7); g.fill();
   });
 }
+
+/* Map mode in the Connect form */
+$("mode").onchange = () => {
+  $("mapname").hidden = $("mode").value !== "localize";
+  if (!$("mapname").hidden && !$("mapname").options.length) notify("No saved maps yet. Build a map and press Save map.");
+};
+
+/* Health */
+function showHealth(h) {
+  if (!h) return;
+  const rows = [];
+  const rate = (label, key, low) => {
+    const v = h.rates[key];
+    rows.push([label, v ? `${v} Hz` : "–", !v || v < low]);
+  };
+  rate("ZED colour", "zed", 5); rate("ZED depth", "depth", 3); rate("Odometry", "odom", 5);
+  rate("Lidar", "lidar", 1); rate("Scan", "scan", 1);
+  const sys = h.system || {};
+  if (sys.cpu !== undefined) rows.push(["Jetson CPU", `${sys.cpu}% (max core ${sys.cpu_max}%)`, sys.cpu_max > 95]);
+  if (sys.gpu !== undefined) rows.push(["Jetson GPU", `${sys.gpu}%`, false]);
+  if (sys.ram_used !== undefined) rows.push(["Memory", `${(sys.ram_used / 1024).toFixed(1)} / ${(sys.ram_total / 1024).toFixed(1)} GB`, sys.ram_used / sys.ram_total > 0.9]);
+  if (sys.temp !== undefined) rows.push(["Hottest part", `${sys.temp} °C`, sys.temp > 85]);
+  if (sys.wifi !== undefined) rows.push(["Wi-Fi signal", `${sys.wifi} dBm`, sys.wifi < -75]);
+  if (sys.disk_free !== undefined) rows.push(["Disk free", `${(sys.disk_free / 1e9).toFixed(0)} GB`, sys.disk_free < 20e9]);
+  $("health").replaceChildren(...rows.flatMap(([name, value, bad]) => [el("dt", name), el("dd", value, { className: bad ? "bad" : "" })]));
+}
+
+/* Runs, maps and camera mount */
+const gb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
+function confirmButton(label, go) {
+  const b = el("button", label);
+  let timer = null;
+  b.onclick = () => {
+    if (timer) { clearTimeout(timer); timer = null; b.classList.remove("asking"); b.textContent = label; go(); return; }
+    b.classList.add("asking"); b.textContent = "Press again";
+    timer = setTimeout(() => { timer = null; b.classList.remove("asking"); b.textContent = label; }, 4000);
+  };
+  return b;
+}
+function showFiles(f) {
+  $("disk").textContent = f.free ? `${gb(f.free)} free on the Jetson` : "";
+  $("runs").replaceChildren(...(f.runs.length ? f.runs.map((r) => {
+    const li = el("li", "");
+    const text = `${r.name} · ${gb(r.bytes)}${r.map ? " · map" : ""}${r.name === f.active_run ? " · recording" : ""}`;
+    li.append(el("span", text));
+    if (r.name !== f.active_run) li.append(confirmButton("Delete", () => send({ type: "delete_run", name: r.name })));
+    return li;
+  }) : [el("li", "No recorded runs.")]));
+  $("maps").replaceChildren(...(f.maps.length ? f.maps.map((m) => {
+    const li = el("li", "");
+    li.append(el("span", m.name + (m.image ? "" : " · no image")),
+              confirmButton("Delete", () => send({ type: "delete_map", name: m.name })));
+    return li;
+  }) : [el("li", "No saved maps.")]));
+  const keep = $("mapname").value;
+  $("mapname").replaceChildren(...f.maps.map((m) => el("option", m.name, { value: m.name })));
+  if (f.maps.some((m) => m.name === keep)) $("mapname").value = keep;
+  if (f.mount) {
+    const inputs = $("mountform").querySelectorAll("input");
+    if (![...inputs].some((i) => i === document.activeElement)) f.mount.forEach((v, i) => { inputs[i].value = v; });
+  }
+}
+$("refreshfiles").onclick = () => send({ type: "files" });
+$("mountform").onsubmit = (e) => {
+  e.preventDefault();
+  send({ type: "mount", values: [...$("mountform").querySelectorAll("input")].map((i) => +i.value) });
+};
+
+/* Map tab: saved or growing map, robot, Nav2 path. Click to place a goal, drag to aim it. */
+function pickTab(t) {
+  tab = t;
+  $("tabnear").setAttribute("aria-selected", String(t === "near"));
+  $("tabmap").setAttribute("aria-selected", String(t === "map"));
+  $("plan").hidden = t !== "near";
+  $("mappanel").hidden = t !== "map";
+  if (state) showMap(state);
+}
+$("tabnear").onclick = () => pickTab("near");
+$("tabmap").onclick = () => pickTab("map");
+
+const mapImg = new Image();
+let mapSeq = 0, mapView = null, pending = null, dragFrom = null;
+function showMap(s) {
+  if (s.map && s.map.seq !== mapSeq) { mapSeq = s.map.seq; mapImg.src = `/map.png?${mapSeq}-${Date.now()}`; }
+  const g = s.goal;
+  $("goaltext").textContent = pending ? `New goal ${pending.x.toFixed(2)}, ${pending.y.toFixed(2)} m`
+    : g ? `${g.text}${g.remaining != null && g.state === "active" ? ` · ${g.remaining} m left` : ""}` : "No goal";
+  $("sendgoal").hidden = !pending;
+  $("sendgoal").disabled = !s.nav_ready;
+  $("cancelgoal").hidden = !(g && (g.state === "active" || g.state === "sent"));
+  $("mapnote").textContent = !s.map ? "No map yet. Connect with Build map or Use saved map."
+    : !s.nav ? "Connect with Navigation on to send goals."
+    : !s.nav_ready ? "Navigation is starting…"
+    : s.stopped ? "Click to place a goal, drag to aim it. The robot moves only after Resume."
+    : "Click to place a goal, drag to aim it.";
+  if (tab === "map") drawMap(s);
+}
+mapImg.onload = () => { if (state && tab === "map") drawMap(state); };
+
+function drawMap(s) {
+  const canvas = $("mapview"), dpr = devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const m = s.map;
+  if (!m || !mapImg.complete || !mapImg.naturalWidth) { mapView = null; return; }
+  const scale = Math.min(w / m.width, h / m.height);   // screen px per map cell
+  const ox = (w - m.width * scale) / 2, oy = (h - m.height * scale) / 2;
+  g.imageSmoothingEnabled = false;
+  g.drawImage(mapImg, ox, oy, m.width * scale, m.height * scale);
+  const toScreen = (x, y) => [ox + (x - m.x) / m.resolution * scale, oy + (m.height - (y - m.y) / m.resolution) * scale];
+  mapView = { toWorld: (px, py) => [m.x + (px - ox) / scale * m.resolution, m.y + (m.height - (py - oy) / scale) * m.resolution] };
+  if (s.path && s.path.length > 1) {
+    g.strokeStyle = "#0b6477"; g.lineWidth = 3; g.beginPath();
+    s.path.forEach(([x, y], i) => { const [px, py] = toScreen(x, y); i ? g.lineTo(px, py) : g.moveTo(px, py); });
+    g.stroke();
+  }
+  const arrow = (x, y, yaw, color, size) => {
+    const [px, py] = toScreen(x, y);
+    g.save(); g.translate(px, py); g.rotate(-yaw); g.fillStyle = color;
+    g.beginPath(); g.moveTo(size, 0); g.lineTo(-size * 0.6, size * 0.6); g.lineTo(-size * 0.3, 0); g.lineTo(-size * 0.6, -size * 0.6); g.fill();
+    g.restore();
+  };
+  const goal = pending || (s.goal && ["sent", "active"].includes(s.goal.state) ? s.goal : null);
+  if (goal) arrow(goal.x, goal.y, goal.yaw, pending ? "#8a5200" : "#0b6477", 12);
+  if (s.pose) arrow(s.pose[0], s.pose[1], s.pose[2], "#c3201b", 14);
+}
+
+const mapPoint = (e) => { const r = $("mapview").getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+$("mapview").onpointerdown = (e) => {
+  if (!mapView || !state || !state.nav) return;
+  $("mapview").setPointerCapture(e.pointerId);
+  dragFrom = mapPoint(e);
+  const [x, y] = mapView.toWorld(...dragFrom);
+  const p = state.pose;
+  pending = { x, y, yaw: p ? Math.atan2(y - p[1], x - p[0]) : 0 };
+  showMap(state);
+};
+$("mapview").onpointermove = (e) => {
+  if (!dragFrom || !pending) return;
+  const [px, py] = mapPoint(e);
+  if (Math.hypot(px - dragFrom[0], py - dragFrom[1]) > 8) pending.yaw = Math.atan2(-(py - dragFrom[1]), px - dragFrom[0]);
+  drawMap(state);
+};
+$("mapview").onpointerup = $("mapview").onpointercancel = () => { dragFrom = null; };
+$("sendgoal").onclick = () => {
+  if (pending && send({ type: "goal", x: pending.x, y: pending.y, yaw: pending.yaw })) pending = null;
+};
+$("cancelgoal").onclick = () => { pending = null; send({ type: "cancel_goal" }); };
+addEventListener("keydown", (e) => { if (e.key === "Escape" && pending) { pending = null; if (state) showMap(state); } });
 
 open();

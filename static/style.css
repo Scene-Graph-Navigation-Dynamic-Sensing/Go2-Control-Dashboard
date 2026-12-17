@@ -109,3 +109,21 @@ summary { cursor: pointer; padding: 6px 0; }
 .views { position: absolute; top: 8px; left: 8px; display: flex; gap: 4px; z-index: 1; }
 .views button { padding: 4px 10px; opacity: .85; }
 .views button[aria-pressed="true"] { opacity: 1; font-weight: 600; outline: 2px solid currentColor; }
+.tabs { display: flex; gap: 6px; }
+.tabs button[aria-selected="true"] { background: var(--joint); border-color: var(--joint); color: #fff; }
+#mappanel { flex: 1; display: flex; flex-direction: column; gap: 8px; }
+#mapview { flex: 1; width: 100%; min-height: 260px; height: 0; cursor: crosshair; touch-action: none; background: #cdcdcd; border-radius: 6px; }
+.health, .files, .mount { grid-column: span 4; }
+h3 { font-size: .95rem; margin: 10px 0 4px; color: var(--quiet); }
+#health { display: grid; grid-template-columns: auto 1fr; gap: 2px 14px; font-variant-numeric: tabular-nums; }
+#health dd.bad { color: var(--stop); }
+.list { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow-y: auto; }
+.list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.list li button { min-height: 32px; padding: 2px 10px; }
+.list li button.asking { background: var(--stop); border-color: var(--stop); color: #fff; }
+.mountgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+.mountgrid label { display: grid; }
+.mountgrid input { width: 100%; }
+.mountgrid button { grid-column: 1 / -1; }
+@media (max-width: 1100px) { .health, .files, .mount { grid-column: span 6; } }
+@media (max-width: 680px) { .health, .files, .mount { grid-column: 1 / -1; } }

@@ -12,7 +12,12 @@
   <div class="who"><h1>Go2</h1><p id="link" role="status">Opening dashboard</p></div>
   <form id="connect">
     <label>Robot address <input id="ip" size="14" inputmode="decimal" autocomplete="off" placeholder="Current hotspot IP" required></label>
-    <label class="check"><input type="checkbox" id="slam"> Build map</label>
+    <label>Map <select id="mode">
+      <option value="free">None</option>
+      <option value="map">Build map</option>
+      <option value="localize">Use saved map</option>
+    </select></label>
+    <select id="mapname" aria-label="Saved map" hidden></select>
     <label class="check"><input type="checkbox" id="nav"> Navigation</label>
     <label class="check"><input type="checkbox" id="zed"> ZED camera</label>
     <label>Record <input id="record" size="10" maxlength="40" pattern="[A-Za-z0-9_\-]*" autocomplete="off" placeholder="run name" title="Empty records nothing. Letters, digits, - or _."></label>
@@ -29,13 +34,29 @@
     <div class="views" id="views" hidden>
       <button type="button" data-view="go2" aria-pressed="true">Go2</button>
       <button type="button" data-view="zed" aria-pressed="false">ZED</button>
+      <button type="button" data-view="depth" aria-pressed="false">Depth</button>
     </div>
     <img id="camera" alt="Live view from the front camera" hidden>
     <p id="nocamera">Camera appears here when the robot connects.</p>
   </section>
 
   <section class="plan" aria-label="Surroundings from above">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tabnear" aria-selected="true">Nearby</button>
+      <button type="button" role="tab" id="tabmap" aria-selected="false">Map</button>
+    </div>
     <canvas id="plan" role="img" aria-label="Lidar points around the robot, seen from above"></canvas>
+    <div id="mappanel" hidden>
+      <canvas id="mapview" role="img" aria-label="Map with the robot, its path and the goal"></canvas>
+      <p id="mapnote" class="hint"></p>
+      <div class="row">
+        <span id="goaltext">No goal</span>
+        <span class="set">
+          <button id="sendgoal" hidden>Send goal</button>
+          <button id="cancelgoal" hidden>Cancel goal</button>
+        </span>
+      </div>
+    </div>
     <dl id="readings"></dl>
   </section>
 
@@ -81,6 +102,36 @@
     <label class="slide">Headlight <input type="range" id="brightness" min="0" max="10" value="0"></label>
     <label class="slide">Volume <input type="range" id="volume" min="0" max="10" value="5"></label>
     <div class="row"><span>Light color</span><span class="set" id="colors"></span></div>
+  </section>
+
+  <section class="health" id="healthpanel" hidden>
+    <h2>Health</h2>
+    <dl id="health"></dl>
+  </section>
+
+  <section class="files" id="filespanel" hidden>
+    <h2>Runs and maps</h2>
+    <p id="disk" class="hint"></p>
+    <h3>Runs</h3>
+    <ul id="runs" class="list"></ul>
+    <h3>Maps</h3>
+    <ul id="maps" class="list"></ul>
+    <button id="refreshfiles">Refresh</button>
+  </section>
+
+  <section class="mount" id="mountpanel" hidden>
+    <h2>Camera mount</h2>
+    <p class="hint">Where the ZED sits, from the robot body centre: x forward, y left, z up (m);
+      roll, pitch, yaw (rad, pitch positive tilts the camera down). Applies from the next Connect.</p>
+    <form id="mountform" class="mountgrid">
+      <label>x <input type="number" step="0.005" min="-1" max="1" required></label>
+      <label>y <input type="number" step="0.005" min="-1" max="1" required></label>
+      <label>z <input type="number" step="0.005" min="-1" max="1" required></label>
+      <label>roll <input type="number" step="0.01" min="-3.1416" max="3.1416" required></label>
+      <label>pitch <input type="number" step="0.01" min="-3.1416" max="3.1416" required></label>
+      <label>yaw <input type="number" step="0.01" min="-3.1416" max="3.1416" required></label>
+      <button>Save mount</button>
+    </form>
   </section>
 
   <section class="log">
