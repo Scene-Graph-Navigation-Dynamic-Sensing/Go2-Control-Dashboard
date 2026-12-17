@@ -23,11 +23,13 @@
     <label>Record <input id="record" size="10" maxlength="40" pattern="[A-Za-z0-9_\-]*" autocomplete="off" placeholder="run name" title="Empty records nothing. Letters, digits, - or _."></label>
     <button>Connect</button>
   </form>
+  <button id="explore" hidden>Explore</button>
   <button id="savemap" hidden>Save map</button>
   <button id="disconnect" hidden>Disconnect</button>
   <button id="stop">Stop <kbd>Space</kbd></button>
 </header>
 <p id="notice" role="alert" hidden></p>
+<p id="exploration" hidden></p>
 
 <main>
   <section class="camera" aria-label="Front camera">

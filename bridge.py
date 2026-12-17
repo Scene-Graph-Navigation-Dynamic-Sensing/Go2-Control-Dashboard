@@ -83,6 +83,34 @@ class Bridge:
         if isinstance(state, dict):
             self._localization, self._localization_at = state, time.monotonic()
 
+    def _on_exploration(self, msg):
+        try:
+            state = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if isinstance(state, dict):
+            self._exploration = state
+
+    def exploration_state(self):
+        """The explorer's last status (Go2-Jetson-Robot explorer.py), or None without one."""
+        s = getattr(self, "_exploration", None)
+        if not s:
+            return None
+        goal = s.get("goal")
+        return {"state": str(s.get("state", ""))[:20], "message": str(s.get("message", ""))[:200],
+                "viewpoints": int(s.get("viewpoints") or 0), "failed": int(s.get("failed") or 0),
+                "frontiers": int(s.get("frontiers") or 0), "known_m2": float(s.get("known_m2") or 0),
+                "elapsed_s": int(s.get("elapsed_s") or 0),
+                "goal": goal if isinstance(goal, list) and len(goal) == 4 else None}
+
+    def explore(self, command):
+        """Sends "start" or "stop" to the explorer. False without ROS."""
+        pub = getattr(self, "_explore_pub", None)
+        if pub is None:
+            return False
+        pub.publish(self._String(data=command))
+        return True
+
     def localization_state(self):
         """The last report from zed_localization, or None when none came in 3 s."""
         s = getattr(self, "_localization", None)   # the demo bridge has no ROS
@@ -200,6 +228,10 @@ class RosBridge(Bridge):
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                              reliability=ReliabilityPolicy.RELIABLE)
         self.node.create_subscription(OccupancyGrid, "map", self._on_map, latched)
+        # Frontier exploration (explorer.py in Go2-Jetson-Robot): status latched, commands plain.
+        self._exploration = None
+        self.node.create_subscription(String, "/go2_jetson/exploration", self._on_exploration, latched)
+        self._explore_pub = self.node.create_publisher(String, "/go2_jetson/explore", 10)
         self.node.create_subscription(Path, "plan", self._on_path, 1)
         self._setup_navigation()
         self._task_pub = self.node.create_publisher(String, "/task/command", 10)

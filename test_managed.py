@@ -67,6 +67,25 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.dash.stopped)
         self.assertFalse(self.bridge.control['enabled'])
 
+    async def test_explore_needs_navigation_and_stop_ends_it(self):
+        from server import Refused
+        owner = object()
+        with self.assertRaisesRegex(Refused, 'Navigation'):
+            await self.dash.handle(owner, {'type': 'explore', 'action': 'start'})
+        sent = []
+        self.bridge.explore = lambda cmd: sent.append(cmd) or True
+        self.bridge.navigation_ready = lambda: True
+        self.dash.driver.nav = True
+        with patch.object(self.dash.driver, 'running', lambda: True):
+            await self.dash.handle(owner, {'type': 'explore', 'action': 'start'})
+        self.assertEqual(sent, ['start'])
+        self.assertFalse(self.dash.stopped)            # starting also resumed
+        self.bridge._exploration = {'state': 'exploring', 'message': 'x'}
+        self.assertEqual(self.dash.state()['exploration']['state'], 'exploring')
+        await self.dash.handle(object(), {'type': 'stop'})
+        self.assertEqual(sent, ['start', 'stop'])
+        self.assertTrue(self.dash.stopped)
+
     async def test_save_map_needs_jetson_setup_and_mapping(self):
         from server import Refused
         owner = object()

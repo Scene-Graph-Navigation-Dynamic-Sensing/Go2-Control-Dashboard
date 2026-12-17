@@ -203,6 +203,9 @@ class Dashboard:
             await result
 
     async def on_stop(self, client, m):
+        explore = self.bridge.exploration_state()
+        if explore and explore["state"] in ("exploring", "returning"):
+            self.bridge.explore("stop")
         if not self.stopped:
             self.log("Stopped.", "warn")
         self.stopped = True
@@ -441,6 +444,27 @@ class Dashboard:
 
     # Text commands ---------------------------------------------------------------
 
+    # Exploration --------------------------------------------------------------
+
+    async def on_explore(self, client, m):
+        """Start or stop frontier exploration. Starting also resumes, since Nav2 drives."""
+        action = m.get("action")
+        if action == "stop":
+            self.bridge.explore("stop")
+            self.log("Exploration stopped.")
+            return
+        if action != "start":
+            raise Refused("Unknown exploration command.")
+        if not (self.driver.running() and self.driver.nav):
+            raise Refused("Connect with Navigation on (and Build map) to explore.")
+        if not self.bridge.navigation_ready():
+            raise Refused("Nav2 is still starting. Try again in a few seconds.")
+        if self.stopped:
+            await self.on_resume(client, m)
+        if not self.bridge.explore("start"):
+            raise Refused("The explorer is not reachable.")
+        self.log("Exploration started: the robot maps the room by itself. Stop halts it at any time.")
+
     def on_task(self, client, m):
         text = " ".join(str(m.get("text", "")).split())
         if not text:
@@ -512,6 +536,7 @@ class Dashboard:
             "nav_ready": self.driver.running() and self.driver.nav and self.bridge.navigation_ready(),
             "map": self.bridge.map_info, "pose": self.bridge.map_pose, "path": self.bridge.path,
             "goal": self.bridge.goal,
+            "exploration": self.bridge.exploration_state(),
             "task": {"online": self.bridge.planner_online(), "planner": self.bridge.planner_name,
                      "id": self.task_id, "log": list(self.bridge.task_log)},
             "health": {"rates": self.bridge.rates(), "system": self.system.snapshot() if self.system else {},

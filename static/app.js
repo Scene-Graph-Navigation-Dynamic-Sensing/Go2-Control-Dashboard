@@ -216,6 +216,11 @@ setInterval(() => {
 }, 500);
 $("disconnect").onclick = () => send({ type: "disconnect" });
 $("savemap").onclick = () => send({ type: "save_map" });
+$("explore").onclick = () => {
+  const e = state && state.exploration;
+  const running = e && (e.state === "exploring" || e.state === "returning");
+  send({ type: "explore", action: running ? "stop" : "start" });
+};
 function pickView(v) {
   view = v;
   document.querySelectorAll("[data-view]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === v)));
@@ -264,6 +269,7 @@ function show(s) {
   $("disconnect").hidden = !s.owned;
   $("disconnect").disabled = s.busy;
   $("savemap").hidden = !s.owned || !s.mapping;
+  showExploration(s);
   $("savemap").disabled = s.busy;
   $("stop").classList.toggle("resume", s.stopped);
   $("stop").replaceChildren(...(s.stopped ? ["Resume"] : ["Stop ", el("kbd", "Space")]));
@@ -513,3 +519,18 @@ $("taskform").onsubmit = (e) => {
 $("canceltask").onclick = () => send({ type: "cancel_task" });
 
 open();
+
+/* Frontier exploration: the explorer on the Jetson reports on /go2_jetson/exploration. */
+function showExploration(s) {
+  const e = s.exploration;
+  const running = !!e && (e.state === "exploring" || e.state === "returning");
+  $("explore").hidden = !s.owned || !s.nav;
+  $("explore").disabled = s.busy || (!running && !s.nav_ready);
+  $("explore").textContent = running ? "Stop exploring" : "Explore";
+  const line = $("exploration");
+  line.hidden = !e || e.state === "idle";
+  if (line.hidden) return;
+  const min = Math.floor(e.elapsed_s / 60), sec = String(e.elapsed_s % 60).padStart(2, "0");
+  line.textContent = `Exploration ${e.state}: ${e.message} · ${e.viewpoints} viewpoints` +
+    (e.failed ? `, ${e.failed} skipped` : "") + ` · ${e.known_m2} m² known · ${min}:${sec}`;
+}
