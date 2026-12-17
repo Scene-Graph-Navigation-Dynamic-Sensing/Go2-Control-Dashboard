@@ -75,6 +75,22 @@ class Bridge:
         self.planner_at = 0.0                         # last status or heartbeat from it
         self.planner_name = ""
 
+    def _on_localization(self, msg):
+        try:
+            state = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if isinstance(state, dict):
+            self._localization, self._localization_at = state, time.monotonic()
+
+    def localization_state(self):
+        """The last report from zed_localization, or None when none came in 3 s."""
+        s = getattr(self, "_localization", None)   # the demo bridge has no ROS
+        if s is None or time.monotonic() - self._localization_at > 3.0:
+            return None
+        return {"ok": bool(s.get("ok")), "state": str(s.get("state", ""))[:120],
+                "confidence": int(s.get("confidence") or 0), "motion_prior": str(s.get("motion_prior", ""))[:20]}
+
     def _tick(self, label):
         self._stamps[label].append(time.monotonic())
 
@@ -168,6 +184,9 @@ class RosBridge(Bridge):
         self._last_zed = 0.0
         self.node.create_subscription(
             CompressedImage, ZED_TOPIC, self._on_zed, qos_profile_sensor_data)
+        # The robot's position source: zed_localization (Go2-Jetson-Robot) reports its state.
+        self._localization, self._localization_at = None, 0.0
+        self.node.create_subscription(String, "/go2_jetson/localization", self._on_localization, 10)
         # Lidar rate only: the cloud itself is not read here.
         self.node.create_subscription(
             PointCloud2, "point_cloud2", lambda m: self._tick("lidar"), qos_profile_sensor_data)

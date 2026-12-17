@@ -346,6 +346,9 @@ function showHealth(h) {
   };
   rate("ZED colour", "zed", 5); rate("ZED depth", "depth", 3); rate("Odometry", "odom", 5);
   rate("Lidar", "lidar", 1); rate("Scan", "scan", 1);
+  const loc = h.localization;
+  if (loc) rows.push(["Position (ZED)", `${loc.state}, confidence ${loc.confidence}%` +
+                      (loc.motion_prior && loc.motion_prior !== "off" ? `, legs ${loc.motion_prior}` : ""), !loc.ok]);
   const sys = h.system || {};
   if (sys.cpu !== undefined) rows.push(["Jetson CPU", `${sys.cpu}% (max core ${sys.cpu_max}%)`, sys.cpu_max > 95]);
   if (sys.gpu !== undefined) rows.push(["Jetson GPU", `${sys.gpu}%`, false]);

@@ -36,10 +36,12 @@ class FileTests(unittest.TestCase):
             (self.runs / name / "x.mcap").write_bytes(b"0" * 1000)
         (self.runs / "notes").mkdir()
         self.maps.mkdir()
-        for ext in (".posegraph", ".data", ".pgm", ".yaml"):
+        for ext in (".area", ".posegraph", ".data", ".pgm", ".yaml"):
             (self.maps / f"lab1{ext}").write_text("x")
         (self.maps / "half.posegraph").write_text("x")
-        self.env = patch.dict(os.environ, {"RUNS_DIR": str(self.runs), "MAPS_DIR": str(self.maps)})
+        (self.maps / "nogrid.area").write_text("x")       # a ZED map without its grid is not usable
+        self.env = patch.dict(os.environ, {"RUNS_DIR": str(self.runs), "MAPS_DIR": str(self.maps),
+                                           "MAP_SOURCE": "zed", "DASHBOARD_ROBOT_ENV": ""})
         self.env.start()
 
     def tearDown(self):
@@ -51,9 +53,14 @@ class FileTests(unittest.TestCase):
         self.assertEqual([r["name"] for r in runs],
                          ["20261217_120000_kitchen", "20261217_110000_lab1", "20261217_100000_lab1"])
         self.assertEqual(runs[0]["bytes"], 1000)
-        self.assertEqual([(m["name"], m["image"]) for m in jetson.list_maps()], [("half", False), ("lab1", True)])
+        self.assertEqual([(m["name"], m["image"]) for m in jetson.list_maps()], [("lab1", True)])
         self.assertTrue(jetson.map_exists("lab1"))
+        self.assertFalse(jetson.map_exists("nogrid"))
+        self.assertFalse(jetson.map_exists("half"))
         self.assertFalse(jetson.map_exists("../lab1"))
+        with patch.dict(os.environ, {"MAP_SOURCE": "lidar"}):
+            self.assertEqual([m["name"] for m in jetson.list_maps()], ["half", "lab1"])
+            self.assertTrue(jetson.map_exists("half"))
 
     def test_active_run_is_the_newest_with_that_name(self):
         self.assertEqual(jetson.active_run("lab1"), "20261217_110000_lab1")
@@ -72,7 +79,7 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(jetson.Refused):
             jetson.delete_map("lab1", in_use="lab1")
         jetson.delete_map("lab1")
-        self.assertEqual(sorted(p.name for p in self.maps.iterdir()), ["half.posegraph"])
+        self.assertEqual(sorted(p.name for p in self.maps.iterdir()), ["half.posegraph", "nogrid.area"])
         with self.assertRaises(jetson.Refused):
             jetson.delete_map("lab1")
 
@@ -97,6 +104,12 @@ class MountTests(unittest.TestCase):
         self.assertIn("ZED_MODEL=zed2", text)
         self.assertIn("# ZED position", text)
         self.assertEqual(jetson.read_mount(), [0.3, 0.0, 0.1, 0.0, 0.17, 0.0])
+
+    def test_map_source_from_robot_env(self):
+        self.assertEqual(jetson.map_source(), "zed")
+        self.env_file.write_text(self.env_file.read_text() + "MAP_SOURCE=lidar\n")
+        self.assertEqual(jetson.map_source(), "lidar")
+        self.assertEqual(jetson.read_env("ZED_MODEL"), "zed2")
 
     def test_bad_values_are_refused(self):
         for bad in ([0, 0, 0], [0, 0, 0, 0, 0, "x"], [2, 0, 0, 0, 0, 0], [0, 0, 0, 0, 4, 0],

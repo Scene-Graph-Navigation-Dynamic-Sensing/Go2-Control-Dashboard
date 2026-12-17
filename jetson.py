@@ -56,14 +56,25 @@ def list_runs():
     return runs
 
 
+MAP_FILES = {"zed": (".area", ".yaml"), "lidar": (".posegraph",)}
+
+
+def map_source():
+    """MAP_SOURCE in robot.env: zed (the ZED SDK's tracking and depth grid, default) or lidar."""
+    value = (read_env("MAP_SOURCE") or os.environ.get("MAP_SOURCE") or "zed").strip().lower()
+    return value if value in MAP_FILES else "zed"
+
+
 def list_maps():
+    """Saved maps the robot can localize on with the current MAP_SOURCE."""
     root = maps_dir()
     if not root or not root.is_dir():
         return []
-    names = sorted({p.name[:-len(".posegraph")] for p in root.glob("*.posegraph")})
+    needed = MAP_FILES[map_source()]
+    names = sorted({p.stem for p in root.glob(f"*{needed[0]}")})
     return [{"name": n, "image": (root / f"{n}.pgm").exists(),
-             "modified": int((root / f"{n}.posegraph").stat().st_mtime)} for n in names
-            if RUN_NAME.fullmatch(n)]
+             "modified": int((root / f"{n}{needed[0]}").stat().st_mtime)} for n in names
+            if RUN_NAME.fullmatch(n) and all((root / f"{n}{ext}").exists() for ext in needed)]
 
 
 def disk_free():
@@ -76,7 +87,8 @@ def disk_free():
 
 def map_exists(name):
     root = maps_dir()
-    return bool(root and RUN_NAME.fullmatch(name) and (root / f"{name}.posegraph").exists())
+    return bool(root and RUN_NAME.fullmatch(name)
+                and all((root / f"{name}{ext}").exists() for ext in MAP_FILES[map_source()]))
 
 
 def delete_run(name, active=None):
@@ -98,7 +110,7 @@ def delete_map(name, in_use=None):
     if name == in_use:
         raise Refused("The robot is using this map. Disconnect first.")
     files = [p for p in root.glob(f"{name}.*")
-             if p.suffix in (".posegraph", ".data", ".pgm", ".yaml")]
+             if p.suffix in (".area", ".posegraph", ".data", ".pgm", ".yaml")]
     if not files:
         raise Refused("That map is already gone.")
     for p in files:
@@ -121,20 +133,28 @@ def _env_file():
     return _dir("DASHBOARD_ROBOT_ENV")
 
 
-def read_mount():
-    """ZED_MOUNT from robot.env as six floats, or None."""
+def read_env(key):
+    """A KEY=value from robot.env (quotes stripped), or None."""
     path = _env_file()
     if not path or not path.exists():
         return None
     for line in path.read_text().splitlines():
-        m = re.fullmatch(r'\s*ZED_MOUNT=["\']?([^"\']*)["\']?\s*', line)
+        m = re.fullmatch(rf'\s*{re.escape(key)}=["\']?([^"\']*)["\']?\s*', line)
         if m:
-            try:
-                values = [float(v) for v in m.group(1).split()]
-            except ValueError:
-                return None
-            return values if len(values) == 6 else None
+            return m.group(1)
     return None
+
+
+def read_mount():
+    """ZED_MOUNT from robot.env as six floats, or None."""
+    text = read_env("ZED_MOUNT")
+    if text is None:
+        return None
+    try:
+        values = [float(v) for v in text.split()]
+    except ValueError:
+        return None
+    return values if len(values) == 6 else None
 
 
 def check_mount(values):

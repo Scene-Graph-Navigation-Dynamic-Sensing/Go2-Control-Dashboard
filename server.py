@@ -378,13 +378,17 @@ class Dashboard:
             raise Refused("Pick a saved map to localize on.")
         if (record or m.get("zed") or localize) and not os.environ.get("DASHBOARD_DRIVER_SCRIPT"):
             raise Refused("The ZED camera, recording and saved maps need the Jetson driver script.")
+        zed = bool(m.get("zed"))
+        if mode != "free" and jetson.map_source() == "zed" and not zed:
+            zed = True     # the map and the robot's position come from the ZED
+            self.log("The ZED camera starts too: the map and position come from it.")
         self.busy = True
         try:
             self.avoid = False
             if self.managed:
                 self.stopped = True
             self.log(f"Starting robot driver for {ip}. Close the phone app if it is open.")
-            await self.driver.start(ip, mode == "map", bool(m.get("nav")), bool(m.get("zed")), record, localize)
+            await self.driver.start(ip, mode == "map", bool(m.get("nav")), zed, record, localize)
             if record:
                 self.log(f"Recording run '{record}'. It stops when you disconnect.")
         except FileNotFoundError:
@@ -521,7 +525,8 @@ class Dashboard:
             "goal": self.bridge.goal,
             "task": {"online": self.bridge.planner_online(), "planner": self.bridge.planner_name,
                      "id": self.task_id, "log": list(self.bridge.task_log)},
-            "health": {"rates": self.bridge.rates(), "system": self.system.snapshot() if self.system else {}},
+            "health": {"rates": self.bridge.rates(), "system": self.system.snapshot() if self.system else {},
+                       "localization": self.bridge.localization_state()},
             "unlocked": max(0, math.ceil(self.unlocked_until - time.monotonic())),
             "control": dict(self.bridge.control),
             "camera_live": self.bridge.live() and time.monotonic() - self.bridge.camera_at < 3.0,
