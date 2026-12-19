@@ -6,6 +6,30 @@ Controls the Go2 from a browser, through the `go2_ros2_sdk` ROS driver.
 
 Screenshots come from demo mode (`./run.sh --demo`), so the camera and room are simulated.
 
+```mermaid
+flowchart LR
+    B["Browser<br/>static/ (index.html, app.js)"] <-->|"WebSocket /ws<br/>commands, 0.5 s heartbeat"| S["server.py<br/>safety rules, Stop / Resume"]
+    B -->|"/camera, /map.png"| S
+    S <--> BR["bridge.py<br/>ROS 2 link (or demo robot)"]
+    BR -->|"/go2/input/manual, /go2/input/request"| G["Hardware gate<br/>(Go2-Jetson-Robot)<br/>0.2 m/s, 0.5 rad/s"]
+    G --> D["go2_ros2_sdk driver"] -->|WebRTC| R["Unitree Go2"]
+    BR <-->|"/go2_jetson/explore,<br/>/go2_jetson/exploration"| E["Explorer + Nav2"]
+    E -->|"Nav2 velocity"| G
+    BR <-->|"/task/command, /task/status"| P["Scene graph planner<br/>(lab server)"]
+```
+
+## Autonomous exploration
+
+With **ZED camera**, **Build map** and **Navigation** ticked, Connect shows an
+**Explore** button. Press **Resume**, then **Explore**: the robot maps the room by
+itself with the explorer in Go2-Jetson-Robot. A status strip under the header shows
+the phase, viewpoints, known floor area, elapsed time and how much of the walls and
+furniture the camera has seen from close by. **Stop exploring** or **Stop** ends it.
+
+![Exploration status strip while the robot takes closer looks (sample values)](docs/images/exploration.png)
+
+The screenshot shows sample values injected into demo mode, not a real run.
+
 ## Jetson setup (Jazzy)
 
 Use the sibling `Go2-Jetson-Robot` repository to configure the installed driver
@@ -34,7 +58,8 @@ turn limits, and the acrobatics unlock. Custom velocity requests use those same
 limits and expiry. Stop cancels Nav2 goals; manual driving takes priority over
 navigation. One browser owns control; everyone can Stop.
 
-Build map starts slam_toolbox. Navigation starts the Jazzy-compatible Nav2
+Build map makes the map from the ZED by default (`MAP_SOURCE=zed` in the hardware
+repository; `lidar` uses slam_toolbox). Navigation starts the Jazzy-compatible Nav2
 servers through the gate. Navigation needs a valid map and localization TF;
 select Build map as well when making a new map. Startup/configuration checks
 are separate from validating autonomous movement on the real robot.
