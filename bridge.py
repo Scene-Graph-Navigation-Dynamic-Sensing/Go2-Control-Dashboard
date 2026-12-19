@@ -101,6 +101,8 @@ class Bridge:
                 "viewpoints": int(s.get("viewpoints") or 0), "failed": int(s.get("failed") or 0),
                 "frontiers": int(s.get("frontiers") or 0), "known_m2": float(s.get("known_m2") or 0),
                 "elapsed_s": int(s.get("elapsed_s") or 0),
+                "phase": str(s.get("phase") or "")[:20],
+                "seen_close": min(1.0, max(0.0, float(s.get("seen_close") or 0))),
                 "goal": goal if isinstance(goal, list) and len(goal) == 4 else None}
 
     def explore(self, command):

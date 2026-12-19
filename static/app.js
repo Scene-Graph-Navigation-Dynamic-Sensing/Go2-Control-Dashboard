@@ -31,6 +31,7 @@ function open() {
     releaseAll();
     state = null;
     $("link").textContent = "Dashboard server is not running";
+    $("link").dataset.state = "down";
     setCamera(false);
     setTimeout(open, 1500);
   };
@@ -265,6 +266,7 @@ function show(s) {
   $("link").textContent = s.demo ? "Demo robot" : s.busy ? "Connecting / disconnecting"
     : s.live ? `Connected${s.recording ? " · recording " + s.recording : ""}${s.control.reason ? " · " + s.control.reason : ""}`
     : s.driver || s.owned ? "Waiting for robot · telemetry missing or stale" : "Not connected";
+  $("link").dataset.state = s.demo ? "demo" : s.busy ? "wait" : s.live ? "live" : s.driver || s.owned ? "wait" : "off";
   $("connect").hidden = s.demo || s.driver || s.owned;
   $("disconnect").hidden = !s.owned;
   $("disconnect").disabled = s.busy;
@@ -527,10 +529,30 @@ function showExploration(s) {
   $("explore").hidden = !s.owned || !s.nav;
   $("explore").disabled = s.busy || (!running && !s.nav_ready);
   $("explore").textContent = running ? "Stop exploring" : "Explore";
+  $("explore").classList.toggle("running", running);
+  $("explore").classList.toggle("primary", !running);
   const line = $("exploration");
   line.hidden = !e || e.state === "idle";
   if (line.hidden) return;
+  line.dataset.state = e.state;
   const min = Math.floor(e.elapsed_s / 60), sec = String(e.elapsed_s % 60).padStart(2, "0");
-  line.textContent = `Exploration ${e.state}: ${e.message} · ${e.viewpoints} viewpoints` +
-    (e.failed ? `, ${e.failed} skipped` : "") + ` · ${e.known_m2} m² known · ${min}:${sec}`;
+  const phase = e.phase === "quality" ? "closer looks" : e.phase === "frontier" ? "frontiers" : e.phase;
+  const chips = [`${min}:${sec}`, `${e.viewpoints} viewpoints`, `${e.known_m2} m² known`];
+  if (e.failed) chips.push(`${e.failed} skipped`);
+  if (running && e.frontiers) chips.push(`${e.frontiers} areas left`);
+  if (running && phase) chips.push(phase);
+  const stats = el("span", "", { className: "xstats" });
+  stats.append(...chips.map((c) => el("span", c, { className: "chip" })));
+  const title = { exploring: "Exploring", returning: "Walking back", done: "Explored", stopped: "Exploration stopped",
+                  failed: "Exploration failed" }[e.state] || `Exploration ${e.state}`;
+  const parts = [el("span", title, { className: "xstate" }), el("span", e.message, { className: "xmsg" }), stats];
+  if (e.seen_close) {
+    const pct = Math.round(e.seen_close * 100);
+    const meter = el("span", "", { className: "meter", title: "Walls and furniture seen from within 1.5 m" });
+    const bar = el("span", "");
+    bar.append(el("i", "", { style: `width: ${pct}%` }));
+    meter.append(bar, el("span", `${pct}% seen close`));
+    parts.push(meter);
+  }
+  line.replaceChildren(...parts);
 }

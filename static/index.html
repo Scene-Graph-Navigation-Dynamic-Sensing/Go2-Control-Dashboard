@@ -10,6 +10,7 @@
 <body>
 <header>
   <div class="who"><h1>Go2</h1><p id="link" role="status">Opening dashboard</p></div>
+  <div class="tools">
   <form id="connect">
     <label>Robot address <input id="ip" size="14" inputmode="decimal" autocomplete="off" placeholder="Current hotspot IP" required></label>
     <label>Map <select id="mode">
@@ -21,15 +22,16 @@
     <label class="check"><input type="checkbox" id="nav"> Navigation</label>
     <label class="check"><input type="checkbox" id="zed"> ZED camera</label>
     <label>Record <input id="record" size="10" maxlength="40" pattern="[A-Za-z0-9_\-]*" autocomplete="off" placeholder="run name" title="Empty records nothing. Letters, digits, - or _."></label>
-    <button>Connect</button>
+    <button class="primary">Connect</button>
   </form>
   <button id="explore" hidden>Explore</button>
   <button id="savemap" hidden>Save map</button>
   <button id="disconnect" hidden>Disconnect</button>
+  </div>
   <button id="stop">Stop <kbd>Space</kbd></button>
 </header>
 <p id="notice" role="alert" hidden></p>
-<p id="exploration" hidden></p>
+<div id="exploration" role="status" hidden></div>
 
 <main>
   <section class="camera" aria-label="Front camera">
@@ -54,7 +56,7 @@
       <div class="row">
         <span id="goaltext">No goal</span>
         <span class="set">
-          <button id="sendgoal" hidden>Send goal</button>
+          <button id="sendgoal" class="primary" hidden>Send goal</button>
           <button id="cancelgoal" hidden>Cancel goal</button>
         </span>
       </div>
@@ -66,7 +68,7 @@
     <form id="taskform">
       <label for="tasktext">Ask the robot</label>
       <input id="tasktext" maxlength="200" autocomplete="off" placeholder='e.g. "find the white vase" or "go to the kitchen table"'>
-      <button>Send</button>
+      <button class="primary">Send</button>
       <button type="button" id="canceltask">Cancel</button>
     </form>
     <p id="planner" class="hint"></p>
